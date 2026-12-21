@@ -35,6 +35,9 @@ console.log(JSON.stringify(out));
 '''
 
 
+PREFILL = RUN.split('const out =')[0] + 'console.log(JSON.stringify(Array.from(model.forward(ids, 0, true))));'
+
+
 @pytest.mark.parametrize('name', ['default', 'gate-no-ple', 'plain-recurrent-first', 'attention-free', 'default-rope', 'three-timescales',
                                   'keep-skip', 'keep-attn', 'keep-mixed'])
 def test_wasm_kernels_match_torch(tmp_path, tok, name):  # noqa: F811
@@ -86,3 +89,12 @@ def test_wasm_reads_fp16_weights_the_way_the_native_backend_does(tmp_path, tok):
     done = subprocess.run([NODE, 'run.mjs', json.dumps(ids)], cwd=out, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     np.testing.assert_allclose(json.loads(done.stdout)['prefill'], want, atol=2e-5)
+
+
+def wasm_prefill(directory, built, cfg, meta, tokenizer_json, ids):
+    """Exports `built` to a folder, runs a prefill of ids in Node and returns the logits."""
+    export_runtime(built, cfg, meta, tokenizer_json, directory, 'wasm')
+    (directory / 'prefill.mjs').write_text(PREFILL)
+    done = subprocess.run([NODE, 'prefill.mjs', json.dumps(ids)], cwd=directory, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)

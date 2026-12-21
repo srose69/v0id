@@ -27,19 +27,19 @@ pub fn Mat(comptime F: Fmt) type {
     };
 }
 
-pub inline fn e2m1(idx: U8x) V8 {
-    const mag = idx & usplat(7);
+const I8x = @Vector(8, i32);
+
+/// Twice the e2m1 value (0, 1, 2, 3, 4, 6, 8, 12) as f32, built in the integer domain: the values are the convex
+/// function max(mag, 2 mag - 4, 4 mag - 16), and an integer below 2^23 becomes a float by OR-ing it into the mantissa of
+/// 2^23 and subtracting 2^23 (the magic constant). The factor 1/2 is folded into the block scale by the caller.
+pub inline fn e2m1Tree(idx: U8x) V8 {
     const sh1: Sh5 = @splat(1);
-    const e = mag >> sh1;
-    const m = mag & usplat(1);
-    const sh23: Sh5 = @splat(23);
-    const sh22: Sh5 = @splat(22);
-    const normal = ((e + usplat(126)) << sh23) | (m << sh22);
-    const small = m * usplat(0x3F000000); // 0 or 0.5
-    const bits = @select(u32, e == usplat(0), small, normal);
+    const sh2: Sh5 = @splat(2);
     const sh28: Sh5 = @splat(28);
-    const sign = (idx & usplat(8)) << sh28;
-    return @bitCast(bits | sign);
+    const mag: I8x = @bitCast(idx & usplat(7));
+    const v = @max(mag, @max((mag << sh1) - @as(I8x, @splat(4)), (mag << sh2) - @as(I8x, @splat(16))));
+    const f = @as(V8, @bitCast(@as(U8x, @bitCast(v)) | usplat(0x4B000000))) - splat(8388608.0);
+    return @bitCast(@as(U8x, @bitCast(f)) | ((idx & usplat(8)) << sh28));
 }
 
 pub const Blk = struct { w0: V8, w1: V8, s: f32 };
@@ -59,7 +59,7 @@ pub inline fn loadBlock(comptime F: Fmt, comptime K: usize, m: Mat(F), j: usize,
             const lo: U8x = bytes & @as(@Vector(8, u8), @splat(0x0F));
             const sh4: @Vector(8, u3) = @splat(4);
             const hi: U8x = (bytes >> sh4) & @as(@Vector(8, u8), @splat(0x0F));
-            return .{ .w0 = e2m1(lo), .w1 = e2m1(hi), .s = m.lut[m.scales[j * (K / 16) + b]] };
+            return .{ .w0 = e2m1Tree(lo), .w1 = e2m1Tree(hi), .s = m.lut[m.scales[j * (K / 16) + b]] * 0.5 }; // the tree gives 2 x value
         },
     }
 }

@@ -259,7 +259,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
 | `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
-| `wasm` | works | the Zig kernels as WebAssembly SIMD128, one thread, loaded by `<v0id-chat>`; fp32 weights | **1420** (fp16: 560, NVFP4: 490) | 5700 | Node 24 (V8), i5-14600KF, 1 thread |
+| `wasm` | works | the Zig kernels as WebAssembly SIMD128, one thread, loaded by `<v0id-chat>`; fp32 weights | **1420** (fp16: 560, NVFP4: 520) | 5700 | Node 24 (V8), i5-14600KF, 1 thread |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
 | `php`, pure loops | works | no FFI at all, opcache JIT | 69 | 65 | i5-14600KF, main + 4 worker processes |
