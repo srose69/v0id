@@ -9,6 +9,75 @@ and depth. Around it sits the full path from text to a binary you can ship: trai
 4-bit (NVFP4) quantization-aware training, a single-file model format, and runtimes whose
 kernels are produced from the config, not written for a fixed shape.
 
+<details>
+<summary><b>Features</b></summary>
+
+**Stem and head**
+- Factorized token embeddings: a `[vocab, embedding_dim]` table lifted to `dim` by a projection.
+- Tied output head: ALBERT-style (`dim → embedding_dim`, GELU, LayerNorm), decoded through the same table, so the vocabulary matrix exists once.
+- Per-layer embeddings (PLE, as in Gemma 3n): a second table plus a projection of the first embedding, read after a layer through a gate; `ple_dim` sets the width, `ple: false` turns it off for one layer, `ple_dim: null` for the whole model.
+- Configurable `context_len`: KV-cache capacity in the runtime, length checks in training, default training length for YaRN.
+
+**Positions**
+- RoPE.
+- YaRN context extension (`factor`, `original_max_len`, `beta_fast`, `beta_slow`, `attention_factor`), one function for training and every runtime.
+
+**Residual stream**
+- `mhc`: several residual streams with pre-mix, post-scale and a Sinkhorn-normalized stream-mixing matrix (`streams`, `sinkhorn_iters`).
+- `gate`: GTrXL-style gated residual.
+- `plain`: `x + branch`.
+
+**Layers** (a list, each layer parameterized on its own)
+- `block`: attention and an FFN.
+- `recurrent`: an FFN applied `loops` times with shared weights, depth without parameters.
+- Attention-free layers: any `recurrent` layer, so a model can have attention in 2 layers out of 8.
+
+**Attention**
+- Grouped-query attention: `heads`, `kv_heads`, `head_dim`.
+- Per-layer local window (`window`).
+- Several window scales in one layer: `window: [64, 512, 8192]` computes one attention per scale over the same q/k/v, and a learned gate per head and token mixes them.
+- K/V sharing between layers (`kv_from`): the layer adds no KV cache of its own.
+- Attention stride (`keep: {every, offset, mode: attn}`): every token runs the FFN, only every N-th token attends and is written to the layer's KV cache, as in [LoomFormer-Paraplex](https://github.com/srose69/Loomformer-Paraplex).
+- Layer skip (`keep: {every, offset, mode: skip}`): the other tokens bypass the whole layer, with no attention, FFN or PLE compute.
+- Staggered offsets: layers with different `offset` split the tokens between their KV caches (`every: 3`, offsets 0, 1, 2: each token is stored once, KV memory ÷ 3).
+- RoPE, windows and the visible-slot range always use true token positions, not cache slots.
+
+**FFN**
+- SwiMGLU: one shared weight and four binary masks, stored as 1 bit per weight.
+- Mixture of experts: `experts`, `top_k`, a `shared` always-on expert, aux-loss-free load balancing through a router bias (`router_bias_lr`).
+- Per-layer choice between the two.
+
+**Training**
+- `--pt` on `.txt`/`.md`/`.jsonl`, `--sft` on `{"messages": [...]}` dialogues, only the reply is supervised.
+- Telegram exports (`--tgx`): one person, several (`--tgx-target a b c`) or the N most trainable ones (`--tgx-top N`), several exports at once, merged in time order, newest messages for validation and test.
+- `python -m training.tgx`: lists the senders of an export with their `from_id` and trainable dialogue counts.
+- Optimizers: AdamW, Muon (hidden matrices) with AdamW for the rest, `adamwqat`.
+- NVFP4 quantization-aware training: weights trained in place as NVFP4 without a master copy; `e4m3` or `ue5m3` block scales.
+- Byte-level BPE tokenizer trained on your data (or your own `--tokenizer`).
+- Run directory with `best.pt`, `last.pt`, `train.log`, `history.jsonl`, `metrics.json`.
+
+**Model file**
+- One `.srs` file: config, weights, tokenizer.
+- Weight formats `fp32`, `fp16`, `nvfp4`; `--half-dense` keeps large dense tensors (such as the PLE table) in fp16 beside NVFP4 weights.
+- The resolved config is baked into the bundle and read by the runtime; no torch is needed to run it.
+
+**Runtimes**
+- Kernels generated from the config for exactly that model: layers unrolled, sizes, formats and weight offsets baked in, compiled once and cached next to the bundle.
+- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `php`.
+- fp16 is converted in registers; NVFP4 is multiplied straight from the packed codes, never expanded.
+- PHP backend: matrix products through FFI to a CBLAS library (OpenBLAS or the system BLAS), a pure-PHP fallback, worker processes with shared memory.
+- `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI.
+- Out-of-range calls return an error code and touch no memory; long prompts are split into chunks.
+- Chat, raw continuation, `--bench` and `--info` from one entry point.
+
+**Tests**
+- Every backend is compared with the PyTorch model on a matrix of layer layouts: gate or mHC residual, with or without PLE, several windows, MoE, recurrent layers, both `keep` modes.
+- Every shipped config builds and runs; the smaller ones are also checked against the generated runtimes.
+
+**Ready configs:** 13 of them, from a 1M nano to a 135M MoE, listed in [docs/config.md](docs/config.md#shipped-configs).
+
+</details>
+
 ## Train it on your own chats
 
 Point it at a Telegram export and get a model that answers the way the people in that chat answer. All of it
