@@ -1,5 +1,8 @@
 """Shared build helpers: where generated sources and compiled kernels live, hashing, running a compiler."""
+import contextlib
+import fcntl
 import hashlib
+import itertools
 import os
 import subprocess
 
@@ -22,6 +25,35 @@ def kernel_dir(bundle_path):
     raise OSError('no writable directory for generated kernels; set V0ID_KERNEL_DIR')
 
 
+@contextlib.contextmanager
+def build_lock(target):
+    """Exclusive lock on <target>.lock: the tests (and any two programs) may ask for the same kernels at the same time; one
+    builds, the others wait and find the result. Check for the product again after taking the lock."""
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    with open(target + '.lock', 'w') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+_counter = itertools.count()
+
+
+def private_path(directory, stem, suffix):
+    """A file name no other process or session uses: for data that belongs to one running session (the weights a
+    server process reads at startup)."""
+    return os.path.join(directory, f'{stem}.{os.getpid()}.{next(_counter)}{suffix}')
+
+
+def write_atomic(path, text):
+    tmp = private_path(os.path.dirname(path), os.path.basename(path), '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        stream.write(text)
+    os.replace(tmp, path)
+
+
 def read_tree(directory, suffixes):
     """Concatenated text of the primitive sources (part of the cache key)."""
     text = []
@@ -42,11 +74,12 @@ def compile_cached(directory, name, source, extension, command, rebuild=False, e
     """Write `source` as <name>.<extension>, run `command(src, out)` to produce <name>.so; skip if it exists."""
     src = os.path.join(directory, f'{name}.{extension}')
     out = os.path.join(directory, f'{name}.so')
-    if rebuild or not os.path.exists(out):
-        with open(src, 'w', encoding='utf-8') as stream:
-            stream.write(source)
-        done = subprocess.run(command(src, out + '.tmp'), capture_output=True, text=True)
-        if done.returncode:
-            raise RuntimeError(f'kernel build failed ({" ".join(command(src, out)[:2])}):\n{done.stderr[-4000:]}')
-        os.replace(out + '.tmp', out)
+    with build_lock(out):
+        if rebuild or not os.path.exists(out):
+            write_atomic(src, source)
+            tmp = private_path(directory, name, '.so.tmp')
+            done = subprocess.run(command(src, tmp), capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(f'kernel build failed ({" ".join(command(src, out)[:2])}):\n{done.stderr[-4000:]}')
+            os.replace(tmp, out)
     return out

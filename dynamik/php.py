@@ -14,7 +14,7 @@ import subprocess
 import numpy as np
 
 from . import ROOT
-from .build import digest, kernel_dir, read_tree
+from .build import build_lock, digest, kernel_dir, private_path, read_tree, write_atomic
 from .cpp import Gen
 from .layout import Layout
 from .session import Session
@@ -270,7 +270,7 @@ class PhpSession(Session):
         super().__init__()
         self.capacity, self.chunk, self.vocab = cfg.context_len, 128, cfg.vocab_size
         self.layout, self.script = layout, script
-        self.workers = workers
+        self.workers, self.blob_path = workers, blob_path
         env = {**os.environ, 'OPENBLAS_NUM_THREADS': os.environ.get('V0ID_PHP_BLAS_THREADS', '1'), 'OMP_NUM_THREADS': '1'}
         self.proc = subprocess.Popen(command + [script, blob_path, str(workers)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
 
@@ -301,6 +301,8 @@ class PhpSession(Session):
             except OSError:
                 pass
             self.proc.wait(timeout=5)
+        if os.path.exists(self.blob_path):
+            os.remove(self.blob_path)
 
     def __del__(self):
         try:
@@ -327,11 +329,11 @@ def build(cfg, state, bundle_path, rebuild=False, threads=None, **_):
     key = digest(source, read_tree(PRIMITIVES, ('.php',)), layout.data.tobytes()[:0])
     folder = kernel_dir(bundle_path)
     script = os.path.join(folder, f'php_{key}.php')
-    blob_path = os.path.join(folder, f'php_{key}.weights')
-    if rebuild or not os.path.exists(script):
-        with open(script, 'w', encoding='utf-8') as stream:
-            stream.write(source)
-    layout.data.tofile(blob_path)         # weights change with the bundle, not with the generated code
+    with build_lock(script):
+        if rebuild or not os.path.exists(script):
+            write_atomic(script, source)
+    blob_path = private_path(folder, 'weights', '.bin')       # the weights belong to this session, the script to its config
+    layout.data.tofile(blob_path)
     # measured on the 33M model: OpenBLAS products are fast enough that more than 2 workers only add traffic; the
     # reference BLAS and the pure-PHP loops have heavier experts and keep gaining up to ~4
     automatic = 2 if 'openblas' in library.lower() else 4

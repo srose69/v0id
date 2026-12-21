@@ -306,7 +306,7 @@ def test_php_worker_processes_split_experts_and_the_vocabulary(tmp_path, tok, bl
         np.testing.assert_allclose(session.run([int(ids[0, i])]), expected[i], atol=3e-5)
     session.close()
     import subprocess as sp
-    leftovers = sp.run(['pgrep', '-f', session.script], capture_output=True, text=True).stdout.split()
+    leftovers = sp.run(['pgrep', '-f', session.blob_path], capture_output=True, text=True).stdout.split()      # this session's own processes
     assert not leftovers, 'worker processes outlived the session'
 
 

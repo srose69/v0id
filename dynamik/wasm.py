@@ -6,7 +6,7 @@ import os
 import shutil
 import subprocess
 
-from .build import digest, kernel_dir, read_tree
+from .build import build_lock, digest, kernel_dir, read_tree
 from .layout import Layout
 from .zig import PRIMITIVES, ZigGen, zig_command
 
@@ -39,16 +39,17 @@ def compile_wasm(cfg, layout, rebuild=False, bundle_path='.', threads=False):
     key = digest(source, read_tree(PRIMITIVES, ('.zig',)), version, ' '.join(flags))
     folder = os.path.join(kernel_dir(bundle_path), f'wasm_{key}')
     out = os.path.join(folder, 'v0id-mt.wasm' if threads else 'v0id.wasm')
-    if rebuild or not os.path.exists(out):
-        os.makedirs(folder, exist_ok=True)
-        for name in os.listdir(PRIMITIVES):
-            if name.endswith('.zig'):
-                shutil.copy(os.path.join(PRIMITIVES, name), os.path.join(folder, name))
-        with open(os.path.join(folder, 'main.zig'), 'w', encoding='utf-8') as stream:
-            stream.write(source)
-        done = subprocess.run([*zig, 'build-exe', *flags, 'main.zig'], cwd=folder, capture_output=True, text=True)
-        if done.returncode:
-            raise RuntimeError(f'zig build (wasm) failed:\n{done.stderr[-5000:]}')
+    with build_lock(folder):
+        if rebuild or not os.path.exists(out):
+            os.makedirs(folder, exist_ok=True)
+            for name in os.listdir(PRIMITIVES):
+                if name.endswith('.zig'):
+                    shutil.copy(os.path.join(PRIMITIVES, name), os.path.join(folder, name))
+            with open(os.path.join(folder, 'main.zig'), 'w', encoding='utf-8') as stream:
+                stream.write(source)
+            done = subprocess.run([*zig, 'build-exe', *flags, 'main.zig'], cwd=folder, capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(f'zig build (wasm) failed:\n{done.stderr[-5000:]}')
     return out
 
 

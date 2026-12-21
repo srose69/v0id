@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import ROOT
-from .build import digest, kernel_dir, read_tree
+from .build import build_lock, digest, kernel_dir, read_tree
 from .cpp import FMT, CppSession, Gen, cpu_signature
 from .layout import Layout
 
@@ -354,15 +354,16 @@ def build(cfg, state, bundle_path, threads=None, rebuild=False, **_):
     key = digest(source, read_tree(PRIMITIVES, ('.zig',)), version, ' '.join(flags), cpu_signature())
     folder = os.path.join(kernel_dir(bundle_path), f'zig_{key}')
     lib = os.path.join(folder, 'libv0id.so')
-    if rebuild or not os.path.exists(lib):
-        os.makedirs(folder, exist_ok=True)
-        for name in os.listdir(PRIMITIVES):
-            if name.endswith('.zig'):
-                shutil.copy(os.path.join(PRIMITIVES, name), os.path.join(folder, name))
-        with open(os.path.join(folder, 'main.zig'), 'w', encoding='utf-8') as stream:
-            stream.write(source)
-        done = subprocess.run([*zig, 'build-lib', *flags, 'main.zig', '-femit-bin=libv0id.so'], cwd=folder,
-                              capture_output=True, text=True)
-        if done.returncode:
-            raise RuntimeError(f'zig build failed:\n{done.stderr[-5000:]}')
+    with build_lock(folder):
+        if rebuild or not os.path.exists(lib):
+            os.makedirs(folder, exist_ok=True)
+            for name in os.listdir(PRIMITIVES):
+                if name.endswith('.zig'):
+                    shutil.copy(os.path.join(PRIMITIVES, name), os.path.join(folder, name))
+            with open(os.path.join(folder, 'main.zig'), 'w', encoding='utf-8') as stream:
+                stream.write(source)
+            done = subprocess.run([*zig, 'build-lib', *flags, 'main.zig', '-femit-bin=libv0id.so'], cwd=folder,
+                                  capture_output=True, text=True)
+            if done.returncode:
+                raise RuntimeError(f'zig build failed:\n{done.stderr[-5000:]}')
     return CppSession(cfg, layout, lib, threads or min(os.cpu_count() or 1, 8))

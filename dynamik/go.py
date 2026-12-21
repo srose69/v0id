@@ -14,7 +14,7 @@ import subprocess
 import numpy as np
 
 from . import ROOT
-from .build import digest, kernel_dir, read_tree
+from .build import build_lock, digest, kernel_dir, private_path, read_tree
 from .cpp import Gen, cpu_signature
 from .layout import Layout
 from .session import Session
@@ -392,7 +392,7 @@ class GoSession(Session):
         super().__init__()
         self.package = package
         self.capacity, self.chunk, self.vocab = cfg.context_len, 128, cfg.vocab_size
-        self.layout = layout
+        self.layout, self.blob_path = layout, blob_path
         self.proc = subprocess.Popen([command, blob_path, str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def _read(self, n):
@@ -421,6 +421,8 @@ class GoSession(Session):
             except OSError:
                 pass
             self.proc.wait(timeout=10)
+        if os.path.exists(self.blob_path):
+            os.remove(self.blob_path)
 
     def __del__(self):
         try:
@@ -451,23 +453,24 @@ def build(cfg, state, bundle_path, threads=None, rebuild=False, **_):
     key = digest(*(files[name] for name in sorted(files)), SERVE, version, repr(sorted(flags.items())))
     folder = os.path.join(kernel_dir(bundle_path), f'go_{key}')
     binary = os.path.join(folder, 'serve.bin')
-    if rebuild or not os.path.exists(binary):
-        os.makedirs(os.path.join(folder, 'v0id'), exist_ok=True)
-        os.makedirs(os.path.join(folder, 'serve'), exist_ok=True)
-        with open(os.path.join(folder, 'go.mod'), 'w', encoding='utf-8') as stream:
-            stream.write(GO_MOD)
-        for name, text in files.items():
-            with open(os.path.join(folder, 'v0id', name), 'w', encoding='utf-8') as stream:
-                stream.write(text)
-        with open(os.path.join(folder, 'serve', 'main.go'), 'w', encoding='utf-8') as stream:
-            stream.write(SERVE)
-        gofmt = os.path.join(os.path.dirname(go), 'gofmt')
-        if os.path.exists(gofmt):
-            subprocess.run([gofmt, '-w', os.path.join(folder, 'v0id', 'model.go')], capture_output=True)
-        done = subprocess.run([go, 'build', '-o', 'serve.bin', './serve'], cwd=folder, capture_output=True, text=True,
-                              env={**os.environ, **flags})
-        if done.returncode:
-            raise RuntimeError(f'go build failed:\n{done.stderr[-6000:]}')
-    blob_path = os.path.join(folder, 'weights.bin')
-    layout.data.tofile(blob_path)          # the weights belong to the bundle, the generated code only to its config
+    with build_lock(folder):
+        if rebuild or not os.path.exists(binary):
+            os.makedirs(os.path.join(folder, 'v0id'), exist_ok=True)
+            os.makedirs(os.path.join(folder, 'serve'), exist_ok=True)
+            with open(os.path.join(folder, 'go.mod'), 'w', encoding='utf-8') as stream:
+                stream.write(GO_MOD)
+            for name, text in files.items():
+                with open(os.path.join(folder, 'v0id', name), 'w', encoding='utf-8') as stream:
+                    stream.write(text)
+            with open(os.path.join(folder, 'serve', 'main.go'), 'w', encoding='utf-8') as stream:
+                stream.write(SERVE)
+            gofmt = os.path.join(os.path.dirname(go), 'gofmt')
+            if os.path.exists(gofmt):
+                subprocess.run([gofmt, '-w', os.path.join(folder, 'v0id', 'model.go')], capture_output=True)
+            done = subprocess.run([go, 'build', '-o', 'serve.bin', './serve'], cwd=folder, capture_output=True, text=True,
+                                  env={**os.environ, **flags})
+            if done.returncode:
+                raise RuntimeError(f'go build failed:\n{done.stderr[-6000:]}')
+    blob_path = private_path(folder, 'weights', '.bin')       # the weights belong to this session, the generated code to its config
+    layout.data.tofile(blob_path)
     return GoSession(cfg, layout, binary, blob_path, threads or min(os.cpu_count() or 1, 8), files)

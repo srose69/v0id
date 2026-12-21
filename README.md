@@ -308,5 +308,8 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest tests`; with `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs
-mlops-optimizers and nvfp4effma).
+Tests: `pytest` (194 tests, about a minute: they run on 4 workers through pytest-xdist, `-n 0` for one process); with
+`CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is
+checked against the PyTorch model on every layer layout; a new backend joins by adding its name to `BACKENDS` in
+`tests/test_runtime.py`, and a new language port of the text layer by reading `tests/text_fixtures.py`. Kernel builds take a
+file lock (`dynamik/build.py`), so any number of workers may ask for the same kernels at once.
