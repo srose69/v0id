@@ -1,0 +1,10 @@
+torch>=2.6
+numpy
+tokenizers
+pyyaml
+
+# runtime: a C++ compiler (g++ / clang++); cuda backend: nvcc and g++ <= 12; rust backend: planned
+# optional
+# mlops-optimizers + nvfp4effma   --optim adamw on CUDA via mlops, --optim adamwqat (NVFP4 QAT), pack --dtype nvfp4
+# muon-optimizer                  --optim muon on torch < 2.9 (torch >= 2.9 uses torch.optim.Muon)
+# pytest                          tests

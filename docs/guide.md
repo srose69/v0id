@@ -1,0 +1,158 @@
+# Guide
+
+How v0id works, from the math to the generated kernels. Every config key is in [config.md](config.md).
+
+## 1. The model
+
+```
+token ids ─ embedding [vocab, E] ─ embedding_proj ─▶ x₀ [dim]
+                  │                                   │
+                  └── tied head ◀─ ALBERT head ◀─ final RMSNorm ◀─ read-out ◀─ layers
+x₀ ─ PLE bank ─▶ one vector per PLE layer ───────────────────────▶ read after each layer
+```
+
+**Stem.** A `[vocab, embedding_dim]` table and a linear lift to `dim`. The head is
+`dim → embedding_dim`, GELU (tanh), LayerNorm, then the same table transposed plus a bias, so the
+vocabulary matrix exists once.
+
+**Per-layer embeddings (PLE)**, as in Gemma 3n: a second table `[vocab, L·ple_dim]` and a projection of
+the first embedding. `ple_in = (RMSNorm(proj(e)/√dim) + √ple_dim · lookup) / √2`, one `ple_dim` vector
+per PLE layer. After a layer its state is updated by `x += RMSNorm(out_proj(gelu(gate(x)) ⊙ ple_in))`
+(on every stream under mHC).
+
+**Residual.** `mhc` (arXiv:2512.24880) keeps `streams` copies of the state. Before a sublayer they are
+mixed into one input with weights `pre`; after it the branch is added with weights `post` while a
+Sinkhorn-normalized `streams × streams` matrix mixes the streams; all three come from the RMS-normalized
+flattened state. `gate` is `x + σ(Wx + b) ⊙ branch` (bias starts at −2), `plain` is `x + branch`.
+
+**Layers.**
+`block` = attention sublayer, FFN sublayer, optional PLE read, each as `x ← residual(x, branch(norm(pre(x))))`.
+`recurrent` = the FFN sublayer repeated `loops` times with the same weights and PLE read.
+
+* *Attention* is local grouped-query attention with RoPE or YaRN on queries and keys. A layer with
+  `window: [w₁, …, wₙ]` computes n softmax attentions that share q/k/v and differ only in the mask
+  (key `p` visible to query `t` iff `0 ≤ t − p < wᵢ`); a gate `softmax(W_g x + b_g)` per head and token
+  mixes their outputs. With `kv_from`, keys and values are the ones an earlier layer computed (RoPE
+  already applied), so a stack can attend in many layers while storing K/V once.
+* *RoPE / YaRN* (arXiv:2309.00071): dimension `i` rotates `rᵢ` times over `original_max_len`; frequencies
+  with `rᵢ > beta_fast` are kept, those with `rᵢ < beta_slow` are divided by `factor`, a linear ramp
+  blends the rest, and cos/sin are scaled by `0.1 ln(factor) + 1` (so logits scale by its square). The
+  same function (`models/rope.py`, numpy only) feeds training and every runtime.
+* *SwiMGLU* (arXiv:2506.23225): one `W`, four binary masks `Mₘ`,
+  `out = down(Σₘ silu(x(Mₘ⊙W)ᵀ) ⊙ x((1−Mₘ)⊙W)ᵀ)`. The second factor is `xWᵀ − gateₘ`, so one pass over
+  `W` yields the full projection and the four masked ones. Masks are `mask_logits ≥ 0` with a
+  straight-through gradient.
+* *MoE* (arXiv:2408.15664): `s = σ(router(x))`; the `top_k` of `s + bias` are selected; their outputs are
+  combined with `s` renormalized over the selected experts; the bias moves by `router_bias_lr` against the
+  load of the previous step (no auxiliary loss). Padding tokens are not routed.
+
+## 2. Training
+
+`python train.py (--pt PATH... | --sft PATH...) [--config YAML | --init CKPT]`
+
+| source | format |
+|---|---|
+| `--pt` `.txt` / `.md` | documents separated by blank lines |
+| `--pt` `.jsonl` | `{"text": "..."}` per line |
+| `--sft` `.jsonl` | `{"messages": [{"role": "user"/"assistant", "content": "..."}, …]}`, last = assistant |
+| `--tgx` | Telegram Desktop JSON export(s) for either mode |
+
+With `--tgx`, `--pt` uses every text message (chronological, duplicates dropped); `--sft` needs
+`--tgx-target FROM_ID` (the sender to imitate) and trains on each of their replies together with the chain
+of messages it replies to (`--tgx-context`, default 6).
+
+*Splits*: PT keeps the last 2% of documents for validation; SFT is 85/7.5/7.5 in source order. The
+tokenizer (byte-level BPE, `--vocab-size`, special tokens `<pad> <unk> <bos> <sep> <eos> <user> <assistant>`
+as ids 0–6) is trained on the training split only, or given with `--tokenizer`; `--init` reuses the
+checkpoint's. PT documents are `<bos> text <eos>`. SFT prompts are
+`<bos> (<user>|<assistant> text <sep>)* <assistant>`, the reply is `text <eos>`, and only the reply is
+supervised. Lengths: `--block-size` defaults to the length the model is trained at (YaRN
+`original_max_len`, else `min(512, context_len)`), `--context-tokens` to `min(384, context_len/2)`;
+prompt + longest reply must fit `context_len`.
+
+*Optimizers* (`--optim`):
+
+| | |
+|---|---|
+| `adamw` | mlops AdamW on CUDA when installed, torch AdamW otherwise; weight decay on matrices only |
+| `muon` | Muon on hidden 2-D matrices (attention projections, SwiMGLU `W` and output, PLE read), AdamW for the rest (embeddings, PLE table, router, norms, mHC, mask logits, window gates, head). `torch.optim.Muon` for torch ≥ 2.9, else the `muon-optimizer` package. `--muon-lr` is separate from `--lr` |
+| `adamwqat` | NVFP4 quantization-aware training: eligible layers become `QATLinear` (NVFP4 weight trained in place, no master copy), updated by `AdamWQAT`; the rest by mlops AdamW. CUDA only |
+
+QAT converts bias-free `nn.Linear` with `in_features % 64 == 0` and the SwiMGLU `W` (its masks act on the
+dequantized values, gradients flow to the NVFP4 weight). Router, token and PLE tables, norms, mHC, mask
+logits, window gates and the head stay dense. `--qat-scale e4m3|ue5m3` picks the block-scale format.
+
+A run directory holds `best.pt` (weights only), `last.pt` (with optimizer state), `config.json`,
+`tokenizer.json`, `args.json`, `train.log`, `history.jsonl`, `metrics.json`. There is no resume;
+`--init` restarts the schedule.
+
+## 3. The bundle
+
+`python pack.py CKPT [-o out.srs] [--dtype auto|fp32|fp16|nvfp4] [--half-dense]`
+
+A stored zip: `config.json` (the resolved config, all the runtime needs to know the architecture),
+`meta.json`, `model.pt` (weights only, readable by `torch.load`) and `tokenizer.json`. Router counters,
+optimizer state and the tied head copy are dropped; SwiMGLU masks are stored as **bits**
+(`…bits [4, hidden, dim/8]`). Weight formats:
+
+* `fp32`; `fp16` (matrices ≥ 4096 elements except router, mHC, norms, biases);
+* `nvfp4` (default for QAT checkpoints): per quantized weight `X.q4` (packed pairs, column `2c` in the low
+  nibble), `X.q4_scales` (one byte per 16 values), `X.q4_amax`, `X.q4_fmt`; the value is
+  `e2m1 × (block scale × amax) / (6 × scale_max)`. A QAT checkpoint packs losslessly. `--dtype nvfp4` on a
+  dense checkpoint quantizes it after training (CUDA + nvfp4effma) and loses accuracy; train with
+  `adamwqat` instead.
+* `--half-dense` additionally stores the large dense tensors (the PLE table) as fp16.
+
+## 4. The runtime
+
+```
+chat.py ──▶ dynamik/<backend>.py ──▶ generated source ──▶ compiler ──▶ .so ──▶ ctypes
+                │                          ▲
+           layout.py (weight blob)   primitives/<backend>/ (hand-written kernels)
+```
+
+`dynamik/layout.py` turns the bundle's tensors into one 64-byte-aligned blob and a table of entries
+(`vec`, `mat`, `bits`) with offsets. Matrices stay in their stored format; NVFP4 is repacked so that byte
+`b` of a 16-block holds element `b` in the low nibble and `b+8` in the high one, with a 256-entry factor
+table per tensor. A backend generator emits one source file in which the config's layers are unrolled,
+every size is a constant, formats select template instances and weight offsets are literals. The result
+is compiled once (key = hash of generated source, primitives, compiler flags and CPU features) into
+`.v0id_kernels/` next to the bundle and shared by bundles with equal keys. `--rebuild` regenerates.
+
+**Computation without expanding weights.** `fp16` is converted in registers. NVFP4 codes are decoded in
+registers: the three magnitude bits index an 8-entry table (`vpermps` on CPU, a constant array on GPU),
+bit 3 flips the sign, and the per-block scale multiplies the partial dot product. SwiMGLU masks are 1 bit
+per weight: a lane's 8 weights are exactly one mask byte, which selects what goes into each of the four
+gate accumulators next to the full sum.
+
+**cpp** (`primitives/cpp`): every thread runs the whole forward pass (SPMD). Large stages
+(projections, experts, the vocabulary matmul) are split into row blocks with a dynamic counter and end in
+a spin barrier; small computations (norms, mHC, routing, residual updates) are repeated by every thread on
+private data, which is cheaper than a barrier. Rows are decoded once and used for up to 8 tokens;
+software prefetch runs two rows ahead; threads spin ~10 ms between calls and then sleep.
+
+**cuda** (`primitives/cuda`): a warp owns a weight row, each lane reads 8 consecutive weights, the row is
+reduced with shuffles and reused for all tokens of the call. Attention is one block per (query, head) with
+scores in shared memory; routing and expert dispatch are per-token kernels reading expert tables from
+device memory. Needs nvcc and a g++ it supports (≤ 12; `NVCC_CCBIN` overrides).
+
+**Both** share the session logic: KV cache addressed by position, reuse of the prompt prefix shared with
+the previous turn, chunked prefill (128 tokens), and for prefill no work beyond what the last token
+needs: layers after the last K/V owner (and the head) process only the last row; the last owner stores K/V
+for all rows and continues with the last row. Context beyond `context_len` raises `ContextFull`
+(generation stops with `stop_reason: "context"`).
+
+**Adding a backend** means writing `dynamik/<name>.py` (generator, compiler call, a `Session` subclass
+implementing `_forward`) and `primitives/<name>/`; `tests/test_runtime.py` runs every layer layout
+against the PyTorch model, so a new backend is checked by adding its name to `BACKENDS` there.
+
+## 5. Numbers and limits
+
+33M model, i5-14600KF (cpp, 8 threads): decode ~5000 tokens/s, prefill ~30k tokens/s; one thread:
+~2300 / ~12k. Tesla P4 (cuda): decode ~730 tokens/s (about 100 launches per token), prefill ~23k tokens/s.
+Agreement with the PyTorch model: fp32 ~5e-6 on logits of scale 15, fp16 weights ~4e-3, NVFP4 on packed
+codes ~1e-6 against the QAT forward.
+
+Limits: only the `v0id` architecture; all attention layers share one `head_dim`; sampling is temperature,
+top-k, top-p; the Rust backend is not written yet; CUDA decode is launch-bound (CUDA graphs would
+help); training has no resume.

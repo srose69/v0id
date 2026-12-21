@@ -1,0 +1,23 @@
+# Small config for tests and smoke runs (~0.3M parameters): every feature at toy size.
+# MoE with a shared expert, a gated two-timescale SWA layer, K/V sharing, a recurrent layer, mHC, YaRN.
+arch: v0id
+name: v0id-test
+vocab_size: 300
+context_len: 64
+dim: 64
+embedding_dim: 32
+ple_dim: 32
+
+rope: {type: yarn, factor: 2.0}          # original_max_len resolves to context_len / factor = 32
+residual: {type: mhc, streams: 2, sinkhorn_iters: 6}
+
+layers:
+  - type: block
+    attn: {heads: 2, kv_heads: 1, head_dim: 32, window: [4, 16]}   # two timescales, gated per head
+    ffn:  {kind: moe, hidden: 32, experts: 4, top_k: 2, shared: true}
+  - type: block
+    attn: {heads: 2, kv_heads: 1, head_dim: 32, window: 8, kv_from: 0}
+    ffn:  {kind: swimglu, hidden: 32}
+  - type: recurrent
+    ffn:  {kind: swimglu, hidden: 32}
+    loops: 2

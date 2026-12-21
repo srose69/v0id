@@ -1,0 +1,35 @@
+# v0id, 33M parameters: four logical layers, shared K/V in layer 2 -> 3, recurrent last layer.
+arch: v0id
+name: v0id-33m
+vocab_size: 16384          # overwritten by the tokenizer's size when train.py builds the tokenizer
+context_len: 2048           # positions the model is meant to handle; YaRN trains at context_len / factor
+dim: 256
+embedding_dim: 64
+ple_dim: 256
+norm_eps: 1.0e-6
+
+rope:
+  type: yarn
+  theta: 10000
+  factor: 4.0              # trained at context_len / factor (original_max_len overrides), usable up to context_len
+  beta_fast: 32
+  beta_slow: 1
+
+residual:
+  type: mhc
+  streams: 4
+  sinkhorn_iters: 20
+
+layers:
+  - type: block
+    attn: {kind: gqa, heads: 4, kv_heads: 2, head_dim: 64, window: 2048}
+    ffn:  {kind: moe, hidden: 256, experts: 16, top_k: 4}
+  - type: block
+    attn: {kind: gqa, heads: 4, kv_heads: 2, head_dim: 64, window: 2048}
+    ffn:  {kind: moe, hidden: 256, experts: 16, top_k: 4, shared: true}
+  - type: block
+    attn: {kind: gqa, heads: 4, kv_heads: 2, head_dim: 64, window: 2048, kv_from: 1}
+    ffn:  {kind: swimglu, hidden: 256}
+  - type: recurrent
+    ffn:  {kind: swimglu, hidden: 256}
+    loops: 2
