@@ -271,7 +271,7 @@ class ZigGen(Gen):
         w('}')
         w('')
         w('export fn v0id_create(base: [*]const u8, threads: c_int) ?*anyopaque {')
-        w('    const c = std.heap.page_allocator.create(Ctx) catch return null;')
+        w('    const c = v.gpa.create(Ctx) catch return null;')
         w('    const n: usize = @intCast(threads);')
         w('    c.pool = v.Pool{ .n = 1 };')
         w('    c.w = initWeights(base);')
@@ -290,9 +290,9 @@ class ZigGen(Gen):
               'o': 'v.kMaxT * D', 'hidden': f'{ne_max} * v.kMaxT * {h_max}', 'pg': 'v.kMaxT * S * PD', 'po': 'v.kMaxT * S * D',
               'pproj': 'v.kMaxT * NPL * PD'}
         w('    c.sh = .{ ' + ', '.join(f'.{k} = v.allocF32({s})' for k, s in sh.items()) + ' };')
-        w('    c.priv = std.heap.page_allocator.alloc(*Priv, n) catch return null;')
+        w('    c.priv = v.gpa.alloc(*Priv, n) catch return null;')
         w('    for (c.priv) |*slot| {')
-        w('        const p = std.heap.page_allocator.create(Priv) catch return null;')
+        w('        const p = v.gpa.create(Priv) catch return null;')
         sizes = {'x': 'v.kMaxT * S * D', 'xk': 'v.kMaxT * S * D', 'x2': 'v.kMaxT * S * D', 'li': 'v.kMaxT * D', 'h': 'v.kMaxT * D', 'pre': 'v.kMaxT * S',
                  'post': 'v.kMaxT * S', 'res': 'v.kMaxT * S * S', 'scr': f'v.kMaxT * {scr}', 'emb': 'v.kMaxT * EDIM',
                  'orig': 'v.kMaxT * D', 'ple_in': 'v.kMaxT * NPL * PD', 'g2': 'v.kMaxT * S * PD', 'lookup': 'v.kMaxT * NPL * PD',

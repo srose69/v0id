@@ -52,9 +52,7 @@ pub inline fn loadBlock(comptime F: Fmt, comptime K: usize, m: Mat(F), j: usize,
         },
         .f16 => {
             const p = m.w + j * K + b * 16;
-            const h0 = @as(*align(1) const @Vector(8, f16), @ptrCast(p)).*;
-            const h1 = @as(*align(1) const @Vector(8, f16), @ptrCast(p + 8)).*;
-            return .{ .w0 = @floatCast(h0), .w1 = @floatCast(h1), .s = 1.0 };
+            return .{ .w0 = base.loadHalf(p), .w1 = base.loadHalf(p + 8), .s = 1.0 };
         },
         .q4 => {
             const bytes = @as(*align(1) const @Vector(8, u8), @ptrCast(m.codes + j * (K / 2) + b * 8)).*;
@@ -96,11 +94,11 @@ pub inline fn dotTile(comptime F: Fmt, comptime K: usize, comptime TB: usize, m:
         inline for (0..TB) |t| {
             const xp = x + t * ldx + b * 16;
             if (F == .q4) {
-                const p = @mulAdd(V8, blk.w0, load8(xp), blk.w1 * load8(xp + 8));
-                acc0[t] = @mulAdd(V8, p, splat(blk.s), acc0[t]);
+                const p = base.mad(V8, blk.w0, load8(xp), blk.w1 * load8(xp + 8));
+                acc0[t] = base.mad(V8, p, splat(blk.s), acc0[t]);
             } else {
-                acc0[t] = @mulAdd(V8, blk.w0, load8(xp), acc0[t]);
-                acc1[t] = @mulAdd(V8, blk.w1, load8(xp + 8), acc1[t]);
+                acc0[t] = base.mad(V8, blk.w0, load8(xp), acc0[t]);
+                acc1[t] = base.mad(V8, blk.w1, load8(xp + 8), acc1[t]);
             }
         }
     }
@@ -164,8 +162,7 @@ pub fn gatherRow(comptime F: Fmt, m: Mat(F), id: usize, out: [*]f32, n: usize) v
         .f16 => {
             var i: usize = 0;
             while (i < n) : (i += 8) {
-                const h = @as(*align(1) const @Vector(8, f16), @ptrCast(m.w + id * n + i)).*;
-                store8(out + i, @floatCast(h));
+                store8(out + i, base.loadHalf(m.w + id * n + i));
             }
         },
         .q4 => @compileError("embedding tables cannot be NVFP4"),

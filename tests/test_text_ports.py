@@ -26,3 +26,12 @@ def test_go_text_layer_matches_the_reference(fixture_file):
     done = subprocess.run([go, 'test', '-count=1', './...'], cwd=ROOT / 'text' / 'go', capture_output=True, text=True,
                           env={**os.environ, 'V0T_FIXTURES': str(fixture_file), 'GOFLAGS': '-mod=mod', 'GOTOOLCHAIN': 'local'})
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]
+
+
+def test_javascript_text_layer_matches_the_reference(fixture_file):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('needs node')
+    done = subprocess.run([node, '--test', str(ROOT / 'text' / 'js' / 'test.mjs')], capture_output=True, text=True,
+                          env={**os.environ, 'V0T_FIXTURES': str(fixture_file)})
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]

@@ -46,6 +46,8 @@ CREATE = {
 def export_runtime(session, cfg, meta, tokenizer_json, directory, backend):
     if backend == 'go':
         return export_go(session, cfg, meta, tokenizer_json, directory)
+    if backend == 'wasm':
+        return export_web(session, cfg, meta, tokenizer_json, directory)
     os.makedirs(directory, exist_ok=True)
     library = os.path.join(directory, 'libv0id.so')
     shutil.copy(session.lib_path, library)
@@ -168,4 +170,24 @@ def export_go(session, cfg, meta, tokenizer_json, directory):
     gofmt = os.path.join(os.path.dirname(os.path.realpath(__import__('shutil').which('go') or '/usr/local/go/bin/go')), 'gofmt')
     if os.path.exists(gofmt):
         subprocess.run([gofmt, '-w', out], capture_output=True)
+    return out
+
+
+def export_web(model, cfg, meta, tokenizer_json, directory):
+    """A folder of static files: v0id.wasm, weights.bin, tokenizer.json, model.json, the JavaScript that runs them and a
+    demo page. Serve it with any web server; <v0id-chat src="folder/"> puts the model in a page."""
+    from . import ROOT
+    out = str(directory)
+    os.makedirs(out, exist_ok=True)
+    shutil.copy(model.wasm, os.path.join(out, 'v0id.wasm'))
+    model.layout.data.tofile(os.path.join(out, 'weights.bin'))
+    with open(os.path.join(out, 'tokenizer.json'), 'w', encoding='utf-8') as stream:
+        stream.write(tokenizer_json)
+    with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
+        json.dump({**meta, 'backend': 'wasm', 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len, 'max_tokens_per_call': 128,
+                   'weights_bytes': int(model.layout.data.nbytes), 'files': {'wasm': 'v0id.wasm', 'weights': 'weights.bin', 'tokenizer': 'tokenizer.json'}},
+                  stream, indent=1)
+    shutil.copy(os.path.join(ROOT, 'text', 'js', 'v0text.js'), out)
+    for name in ('v0id.js', 'v0id-chat.js', 'index.html', 'cli.mjs'):
+        shutil.copy(os.path.join(ROOT, 'web', name), out)
     return out

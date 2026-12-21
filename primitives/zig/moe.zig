@@ -69,7 +69,7 @@ inline fn swimgluRows8(comptime F: Fmt, comptime K: usize, comptime TB: usize, m
         var acc = splat(0);
         inline for (0..4) |mi| {
             const gm = load8(&gv[mi][t]);
-            acc = @mulAdd(V8, silu8(gm), f - gm, acc);
+            acc = base.mad(V8, silu8(gm), f - gm, acc);
         }
         store8(&out[t], acc);
     }

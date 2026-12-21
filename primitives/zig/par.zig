@@ -1,7 +1,10 @@
 //! SPMD thread pool: every thread runs the same function; big stages are split with Par.pfor and
 //! ended by a spin barrier, small computations are repeated per thread (cheaper than a barrier).
 const std = @import("std");
+const builtin = @import("builtin");
+const base = @import("base.zig");
 const linux = std.os.linux;
+const has_threads = builtin.os.tag == .linux and !builtin.single_threaded; // WebAssembly (no futexes) runs on one thread
 
 // ------------------------------------------------------------------ thread pool
 const Padded = extern struct { v: std.atomic.Value(usize) align(64) };
@@ -27,9 +30,9 @@ pub const Pool = struct {
     const spin_limit: usize = 400_000; // ~10 ms of pause-spinning before a worker sleeps
 
     pub fn start(self: *Pool, n: usize) void {
-        self.n = if (n < 1) 1 else n;
-        if (self.n > 1) {
-            self.threads = std.heap.page_allocator.alloc(std.Thread, self.n - 1) catch |err| @panic(@errorName(err));
+        self.n = if (n < 1 or !has_threads) 1 else n;
+        if (has_threads and self.n > 1) {
+            self.threads = base.gpa.alloc(std.Thread, self.n - 1) catch |err| @panic(@errorName(err));
             for (self.threads, 0..) |*t, i| {
                 t.* = std.Thread.spawn(.{}, worker, .{ self, i + 1 }) catch |err| @panic(@errorName(err));
             }
@@ -38,6 +41,7 @@ pub const Pool = struct {
 
     pub fn stop(self: *Pool) void {
         self.quit.store(true, .release);
+        if (!has_threads) return;
         _ = self.gen.fetchAdd(1, .release);
         _ = linux.futex_3arg(&self.gen.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
         for (self.threads) |t| t.join();
@@ -66,6 +70,7 @@ pub const Pool = struct {
 
     /// Runs f(arg, tid) on every thread (the caller is thread 0) and waits for all of them.
     pub fn run(self: *Pool, f: *const fn (*anyopaque, usize) void, arg: *anyopaque) void {
+        if (!has_threads or self.n == 1) return f(arg, 0);
         self.fn_ptr = f;
         self.arg = arg;
         self.done.store(0, .monotonic);

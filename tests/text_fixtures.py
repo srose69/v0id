@@ -57,6 +57,12 @@ def build(lib, trained, tok, seed=1):
         lib.v0t_rng_seed(ctypes.byref(r), 77)
         draws = [T.draw(lib, logits.tolist(), banned, temperature, top_p, top_k, r) for _ in range(300)]
         samples.append({'logits': logits.tolist(), 'banned': banned, 'temperature': temperature, 'top_p': top_p, 'top_k': top_k, 'seed': '77', 'draws': draws})
+    ties = [float(i % 5) for i in range(300)]            # many exact ties: the lower ids must win at the top-k boundary
+    for temperature, top_p, top_k in [(1.0, 1.0, 7), (0.7, 0.95, 40), (0.0, 1.0, 0)]:
+        r = T.Rng()
+        lib.v0t_rng_seed(ctypes.byref(r), 9)
+        samples.append({'logits': ties, 'banned': [4], 'temperature': temperature, 'top_p': top_p, 'top_k': top_k, 'seed': '9',
+                        'draws': [T.draw(lib, ties, [4], temperature, top_p, top_k, r) for _ in range(200)]})
     r = T.Rng()                                         # four equal tokens: the mass before the third is exactly 0.5
     lib.v0t_rng_seed(ctypes.byref(r), 8)
     samples.append({'logits': [1.0] * 4, 'banned': [], 'temperature': 1.0, 'top_p': 0.5, 'top_k': 0, 'seed': '8',

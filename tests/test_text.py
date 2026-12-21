@@ -114,6 +114,8 @@ ALPHABET = list('abcXYZ019 \t\n\r\x0b\x0c.,!?\'"-_/\\()[]{}<>@#$%^&*+=~`|:;') + 
                                                                              '😀', '🎉', '́', '٣', '٣', '²', '½', 'Ⅻ', '​', '­', '�', '\x00', '\x1f',
                                                                              "'s", "'t", "'re", "'ve", "'ll", "'d", "'m", "'S", ' ', '  ']
 
+ALPHABET += ['\ufeff', '\u180e', '\u2028', '\u000b', '\u001c']
+
 
 def random_strings(count, seed=0):
     rng = random.Random(seed)

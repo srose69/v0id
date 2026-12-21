@@ -44,7 +44,7 @@ pub fn attend(comptime HD: usize, q: [*]const f32, kc: [*]const f32, vc: [*]cons
         const kp = kc + (start + p) * HD;
         if (p + 4 < n) @prefetch(kc + (start + p + 4) * HD, opts);
         var s = splat(0);
-        inline for (0..NV) |i| s = @mulAdd(V8, qv[i], load8(kp + i * 8), s);
+        inline for (0..NV) |i| s = base.mad(V8, qv[i], load8(kp + i * 8), s);
         scores[p] = hsum(s);
         top = @max(top, scores[p]);
     }
@@ -65,7 +65,7 @@ pub fn attend(comptime HD: usize, q: [*]const f32, kc: [*]const f32, vc: [*]cons
         const vp = vc + (start + p) * HD;
         if (p + 4 < n) @prefetch(vc + (start + p + 4) * HD, opts);
         const w = splat(scores[p] * inv);
-        inline for (0..NV) |i| acc[i] = @mulAdd(V8, w, load8(vp + i * 8), acc[i]);
+        inline for (0..NV) |i| acc[i] = base.mad(V8, w, load8(vp + i * 8), acc[i]);
     }
     inline for (0..NV) |i| store8(out + i * 8, acc[i]);
 }

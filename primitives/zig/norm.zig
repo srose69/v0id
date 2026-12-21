@@ -21,7 +21,7 @@ pub fn rmsnormRows(comptime D: usize, x: [*]const f32, w: [*]const f32, T: usize
         var j: usize = 0;
         while (j < D) : (j += 8) {
             const v = load8(xp + j);
-            s = @mulAdd(V8, v, v, s);
+            s = base.mad(V8, v, v, s);
         }
         const r = 1.0 / @sqrt(hsum(s) / fl(D) + eps);
         j = 0;
@@ -44,7 +44,7 @@ pub fn mhcMaps(comptime S: usize, comptime D: usize, comptime ITERS: usize, m: M
         var j: usize = 0;
         while (j < SD) : (j += 8) {
             const v = load8(xp + j);
-            s = @mulAdd(V8, v, v, s);
+            s = base.mad(V8, v, v, s);
         }
         const r = 1.0 / @sqrt(hsum(s) / fl(SD) + eps);
         j = 0;
@@ -98,7 +98,7 @@ pub fn mhcMix(comptime S: usize, comptime D: usize, pre: [*]const f32, x: [*]con
         var j: usize = 0;
         while (j < D) : (j += 8) {
             var acc = splat(0);
-            inline for (0..S) |s| acc = @mulAdd(V8, splat(pre[t * S + s]), load8(x + (t * S + s) * D + j), acc);
+            inline for (0..S) |s| acc = base.mad(V8, splat(pre[t * S + s]), load8(x + (t * S + s) * D + j), acc);
             store8(out + t * D + j, acc);
         }
     }
@@ -111,7 +111,7 @@ pub fn mhcMerge(comptime S: usize, comptime D: usize, x: [*]const f32, res: [*]c
             var j: usize = 0;
             while (j < D) : (j += 8) {
                 var acc = splat(post[t * S + o]) * load8(branch + t * D + j);
-                inline for (0..S) |i| acc = @mulAdd(V8, splat(res[(t * S + i) * S + o]), load8(x + (t * S + i) * D + j), acc);
+                inline for (0..S) |i| acc = base.mad(V8, splat(res[(t * S + i) * S + o]), load8(x + (t * S + i) * D + j), acc);
                 store8(out + (t * S + o) * D + j, acc);
             }
         }
@@ -127,7 +127,7 @@ pub fn plainMerge(comptime D: usize, x: [*]const f32, branch: [*]const f32, T: u
 pub fn gateMerge(comptime D: usize, gate: Mat(.f32), bias: [*]const f32, x: [*]const f32, branch: [*]const f32, T: usize, scratch: [*]f32, out: [*]f32) void {
     gemmRows(.f32, D, gate, 0, D, x, D, T, scratch, D, bias, 0);
     var i: usize = 0;
-    while (i < T * D) : (i += 8) store8(out + i, @mulAdd(V8, sigmoid8(load8(scratch + i)), load8(branch + i), load8(x + i)));
+    while (i < T * D) : (i += 8) store8(out + i, base.mad(V8, sigmoid8(load8(scratch + i)), load8(branch + i), load8(x + i)));
 }
 
 pub fn addInto(x: [*]f32, y: [*]const f32, n: usize) void {

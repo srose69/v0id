@@ -9,6 +9,8 @@ and depth. Around it sits the full path from text to a binary you can ship: trai
 4-bit (NVFP4) quantization-aware training, a single-file model format, and runtimes whose
 kernels are produced from the config, not written for a fixed shape.
 
+P.S: I❤️⭐️
+
 <details>
 <summary><b>Features</b></summary>
 
@@ -63,11 +65,12 @@ kernels are produced from the config, not written for a fixed shape.
 
 **Runtimes**
 - Kernels generated from the config for exactly that model: layers unrolled, sizes, formats and weight offsets baked in, compiled once and cached next to the bundle.
-- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `go` (no cgo, no assembly), `php`.
+- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `go` (no cgo, no assembly), `wasm` (the Zig kernels in a browser, SIMD128), `php`.
 - fp16 is converted in registers; NVFP4 is multiplied straight from the packed codes, never expanded.
 - PHP backend: matrix products through FFI to a CBLAS library (OpenBLAS or the system BLAS), a pure-PHP fallback, worker processes with shared memory.
 - `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI. With `--backend go` it writes a ready Go module instead: the model as a Go package, the text layer, the weights and a chat program.
-- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`) and in Go (`text/go`), tested against the Python implementation.
+- `chat.py --export DIR --backend wasm`: a folder of static files; `<v0id-chat src="DIR/">` runs the model in a web page, no server code, nothing leaves the browser.
+- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`), Go (`text/go`) and JavaScript (`text/js`), tested against the Python implementation.
 - Out-of-range calls return an error code and touch no memory; long prompts are split into chunks.
 - Chat, raw continuation, `--bench` and `--info` from one entry point.
 
@@ -136,7 +139,8 @@ python pack.py runs/<run>/best.pt -o chat.srs && python chat.py chat.srs
   KV cache; the tokenizer, the chat prompt format and the sampler are a second small C file (`text/c`) with
   no dependencies. Where FFI is awkward there are native backends: **Go** (`--backend go`) exports a plain
   Go module, no cgo, with the model, the tokenizer and the sampler in Go and a chat program to start from;
-  **PHP** runs in the interpreter itself.
+  **WebAssembly** (`--backend wasm`) exports a folder of static files and one HTML tag puts the model in a
+  page; **PHP** runs in the interpreter itself.
 
 ## Two models, one codebase
 
@@ -210,6 +214,23 @@ python chat.py model.srs                            # --backend cpp|zig|cuda, --
 python chat.py model.srs --export dist/             # libv0id.so + weights.bin + v0id.h
 ```
 
+## In a web page
+
+```bash
+python chat.py model.srs --backend wasm --export site/model     # v0id.wasm, weights.bin, tokenizer.json, the JavaScript, a demo page
+```
+
+```html
+<script type="module" src="/model/v0id-chat.js"></script>
+<v0id-chat src="/model/"></v0id-chat>
+```
+
+The weights are fetched once and used in place from the WebAssembly memory; the tokenizer, the chat prompt and the sampler are
+plain JavaScript (`v0text.js`), so the page needs nothing else. For your own interface use `loadModel(url)` from `v0id.js`:
+`const m = await loadModel('/model/'); await m.chat([{ text: 'hello' }], { onText })`. Any static server works; try it with
+`python -m http.server` in the export folder and open `index.html`. `node cli.mjs FOLDER --message "hello"` runs the same code
+without a browser.
+
 ## Embedding the exported model
 
 ```c
@@ -238,6 +259,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
 | `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
+| `wasm` | works | the Zig kernels as WebAssembly SIMD128, one thread, loaded by `<v0id-chat>`; fp32 weights | **1420** (fp16: 560, NVFP4: 490) | 5700 | Node 24 (V8), i5-14600KF, 1 thread |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
 | `php`, pure loops | works | no FFI at all, opcache JIT | 69 | 65 | i5-14600KF, main + 4 worker processes |

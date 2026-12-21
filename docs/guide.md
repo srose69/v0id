@@ -200,6 +200,23 @@ i5-14600KF it decodes ~1250 tokens/s (395 with one), a quarter of the C++ backen
 the obvious next step and fits next to the Go code as a build-tagged file. `Forward` returns `ErrRange` instead
 of touching memory for a call outside `[0, ContextLen)` or with more than `MaxTokensPerCall` tokens.
 
+### In a web page (WebAssembly)
+
+`chat.py MODEL.srs --backend wasm --export DIR` compiles the Zig kernels (`primitives/zig`, the same files as the native
+Zig backend) for `wasm32-freestanding` with SIMD128, single-threaded and without libc, and writes `v0id.wasm`,
+`weights.bin`, `tokenizer.json`, `model.json`, `v0text.js` (tokenizer, chat prompt, stream, sampler, `generate`),
+`v0id.js` (`loadModel`), `v0id-chat.js` (the `<v0id-chat src="...">` element), `index.html` and `cli.mjs`. The module
+exports `v0id_alloc` / `v0id_free` for buffers in its linear memory, and `v0id_create`, `v0id_forward`, `v0id_destroy`
+with the C ABI of the other backends; `loadModel` streams `weights.bin` into one allocation of that memory and the model
+reads it there, so the file is the memory (plus the KV cache).
+
+Two things differ from the native build, both inside the primitives: WebAssembly has no fused multiply-add, so `mad` is a
+multiply and an add (Zig would otherwise call a software `fmaf` and run 13 times slower), and no half-precision
+conversion, so `loadHalf` rearranges the bits of eight halves at once. Measured with Node 24 on the 33M model: fp32
+~1420 tokens/s decode and ~5700 prefill, fp16 ~560 / ~3600, NVFP4 ~490 / ~3200; one thread, because a page
+cannot spin barriers. The weights are 4 bytes per parameter in fp32, 2 in fp16 and about 0.6 in NVFP4, which is what
+the download costs. `Model.forward(ids, pos0)` throws a `RangeError` instead of running outside the context.
+
 ## 6. Numbers and limits
 
 33M model, i5-14600KF (cpp and zig, 8 threads): decode ~4600 tokens/s, prefill ~30k tokens/s; one thread:

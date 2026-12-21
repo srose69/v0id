@@ -4,6 +4,7 @@
 
 pub const kMaxT = @import("base.zig").kMaxT;
 pub const allocF32 = @import("base.zig").allocF32;
+pub const gpa = @import("base.zig").gpa;
 pub const Pool = @import("par.zig").Pool;
 pub const Par = @import("par.zig").Par;
 pub const Fmt = @import("gemm.zig").Fmt;

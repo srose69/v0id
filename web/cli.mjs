@@ -1,0 +1,19 @@
+// node cli.mjs FOLDER --message "hello" | --prompt "text" [--tokens N] [--temperature T] [--top-p P] [--top-k K] [--seed S] [--ids]
+// Runs an exported web model from disk with the same code the page uses.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadModel } from './v0id.js';
+
+const args = process.argv.slice(2);
+const folder = path.resolve(args.shift() ?? '.');
+const opt = (name, fallback) => { const i = args.indexOf(`--${name}`); return i < 0 ? fallback : args[i + 1]; };
+const readFile = (url) => new Response(fs.readFileSync(fileURLToPath(url)));
+const model = await loadModel(pathToFileURL(folder + path.sep).href, { fetchFn: async (url) => readFile(url) });
+const options = { maxNew: Number(opt('tokens', 120)), seed: Number(opt('seed', 42)),
+  sampling: { temperature: Number(opt('temperature', 0.8)), topP: Number(opt('top-p', 0.9)), topK: Number(opt('top-k', 40)) } };
+const ids = args.includes('--ids');
+if (!ids) options.onText = (s) => process.stdout.write(s);
+const result = opt('message', null) !== null ? await model.chat([{ text: opt('message') }], options) : await model.complete(opt('prompt', ''), options);
+console.log(ids ? JSON.stringify(result.ids) : '');
+console.error(`[${result.ids.length} tokens, stopped: ${result.reason}]`);
