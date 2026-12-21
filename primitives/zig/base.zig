@@ -2,8 +2,35 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// A bump allocator over the linear memory of a WebAssembly instance (memory.grow); nothing is ever freed. The runtime
+/// allocates only while a model is created (weights, KV caches, scratch), from one thread, so this is all it needs, and
+/// it works with shared memory, where the standard WebAssembly allocator does not.
+const WasmBump = struct {
+    var next: usize = 0; // the next free byte; 0 until the first call
+    var end: usize = 0;
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree };
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const page = 64 * 1024;
+        if (next == 0) {
+            end = @wasmMemorySize(0) * page;
+            next = @intFromPtr(@extern([*]u8, .{ .name = "__heap_base" }));
+        }
+        const start = alignment.forward(next);
+        const stop = start +| len;
+        if (stop > end) {
+            const pages = (stop - end + page - 1) / page;
+            if (@wasmMemoryGrow(0, pages) < 0) return null;
+            end += pages * page;
+        }
+        next = stop;
+        return @ptrFromInt(start);
+    }
+};
+
 /// The allocator of the runtime: pages from the OS, or the linear memory of a WebAssembly instance.
-pub const gpa = if (builtin.cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator;
+pub const gpa = if (builtin.cpu.arch.isWasm()) std.mem.Allocator{ .ptr = undefined, .vtable = &WasmBump.vtable } else std.heap.page_allocator;
 
 pub const kMaxT: usize = 128; // token rows per forward call
 pub const V8 = @Vector(8, f32);

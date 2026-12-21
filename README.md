@@ -227,8 +227,9 @@ python chat.py model.srs --backend wasm --export site/model     # v0id.wasm, wei
 
 The weights are fetched once and used in place from the WebAssembly memory; the tokenizer, the chat prompt and the sampler are
 plain JavaScript (`v0text.js`), so the page needs nothing else. For your own interface use `loadModel(url)` from `v0id.js`:
-`const m = await loadModel('/model/'); await m.chat([{ text: 'hello' }], { onText })`. Any static server works; try it with
-`python -m http.server` in the export folder and open `index.html`. `node cli.mjs FOLDER --message "hello"` runs the same code
+`const m = await loadModel('/model/'); await m.chat([{ text: 'hello' }], { onText })`. `python serve.py` in the export folder serves it with the two headers that let a page share memory between threads
+(`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`); with them the model runs on up to 8
+Web Workers (about 2.7× the decode speed of one thread), without them, on any static server, it quietly stays on one. `node cli.mjs FOLDER --message "hello"` runs the same code
 without a browser.
 
 ## Embedding the exported model
@@ -259,7 +260,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
 | `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
-| `wasm` | works | the Zig kernels as WebAssembly SIMD128, one thread, loaded by `<v0id-chat>`; fp32 weights | **1420** (fp16: 560, NVFP4: 520) | 5700 | Node 24 (V8), i5-14600KF, 1 thread |
+| `wasm` | works | the Zig kernels as WebAssembly SIMD128, loaded by `<v0id-chat>`; Web Workers on shared memory when the page is cross-origin isolated, one thread otherwise | **3760** (1 thread: 1420; fp16: 560, NVFP4: 520, 1 thread) | 17 700 (1 thread: 5700) | Node 24 (V8), i5-14600KF, 8 workers |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
 | `php`, pure loops | works | no FFI at all, opcache JIT | 69 | 65 | i5-14600KF, main + 4 worker processes |

@@ -21,7 +21,7 @@ RUN = '''
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadModel } from './v0id.js';
-const model = await loadModel(pathToFileURL(process.cwd() + '/').href, { fetchFn: async (u) => new Response(fs.readFileSync(fileURLToPath(u))) });
+const model = await loadModel(pathToFileURL(process.cwd() + '/').href, { threads: Number(process.argv[3] ?? 1), fetchFn: async (u) => new Response(fs.readFileSync(fileURLToPath(u))) });
 const ids = JSON.parse(process.argv[2]);
 const out = { prefill: Array.from(model.forward(ids, 0, true)), chunked: null, steps: [] };
 model.forward(ids.slice(0, 9), 0, false);
@@ -31,11 +31,13 @@ for (let i = 0; i < ids.length; i++) out.steps.push(Array.from(model.forward([id
 let range = false;
 try { model.forward([1], model.contextLen, true); } catch (e) { range = e instanceof RangeError; }
 out.range = range;
-console.log(JSON.stringify(out));
+out.threads = model.threads;
+model.dispose();
+process.stdout.write(JSON.stringify(out) + '\\n', () => process.exit(0));
 '''
 
 
-PREFILL = RUN.split('const out =')[0] + 'console.log(JSON.stringify(Array.from(model.forward(ids, 0, true))));'
+PREFILL = RUN.split('const out =')[0] + 'const logits = JSON.stringify(Array.from(model.forward(ids, 0, true)));\nmodel.dispose();\nprocess.stdout.write(logits + "\\n", () => process.exit(0));'
 
 
 @pytest.mark.parametrize('name', ['default', 'gate-no-ple', 'plain-recurrent-first', 'attention-free', 'default-rope', 'three-timescales',
@@ -48,14 +50,16 @@ def test_wasm_kernels_match_torch(tmp_path, tok, name):  # noqa: F811
     with torch.no_grad():
         expected = model(sequence)[0].numpy()
     (out / 'run.mjs').write_text(RUN)
-    done = subprocess.run([NODE, 'run.mjs', json.dumps(sequence[0].tolist())], cwd=out, capture_output=True, text=True)
-    assert done.returncode == 0, done.stderr
-    got = json.loads(done.stdout)
-    np.testing.assert_allclose(got['prefill'], expected[-1], atol=3e-5)
-    np.testing.assert_allclose(got['chunked'], expected[-1], atol=3e-5)
-    for i in range(41):
-        np.testing.assert_allclose(got['steps'][i], expected[i], atol=3e-5)
-    assert got['range'] is True                                           # a call past the context is refused, not executed
+    for threads in (1, 4):                                                    # one thread, and Web Workers on shared memory
+        done = subprocess.run([NODE, 'run.mjs', json.dumps(sequence[0].tolist()), str(threads)], cwd=out, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        got = json.loads(done.stdout)
+        assert got['threads'] == threads
+        np.testing.assert_allclose(got['prefill'], expected[-1], atol=3e-5)
+        np.testing.assert_allclose(got['chunked'], expected[-1], atol=3e-5)
+        for i in range(41):
+            np.testing.assert_allclose(got['steps'][i], expected[i], atol=3e-5)
+        assert got['range'] is True                                           # a call past the context is refused, not executed
 
 
 def test_web_export_is_a_folder_of_static_files_that_generates_like_another_backend(tmp_path, tok):  # noqa: F811
@@ -63,7 +67,7 @@ def test_web_export_is_a_folder_of_static_files_that_generates_like_another_back
     out = tmp_path / 'web'
     export_runtime(built, config_from_dict(load_bundle(tmp_path / 'm.srs')[1]), meta, tok.to_str(), out, 'wasm')
     assert {p.name for p in out.iterdir()} == {'v0id.wasm', 'weights.bin', 'tokenizer.json', 'model.json', 'v0text.js', 'v0id.js',
-                                               'v0id-chat.js', 'index.html', 'cli.mjs'}
+                                               'v0id-chat.js', 'index.html', 'cli.mjs', 'v0id-worker.js', 'v0id-mt.wasm', 'serve.py'}
     assert json.loads((out / 'model.json').read_text())['weights_bytes'] == (out / 'weights.bin').stat().st_size
     (tmp_path / 'cpp').mkdir()
     _, reference, _ = make_bundle(tmp_path / 'cpp', tok, variant('default'), backend='cpp')

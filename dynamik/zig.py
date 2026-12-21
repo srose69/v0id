@@ -30,6 +30,8 @@ def zig_command():
 
 
 class ZigGen(Gen):
+    mt = False       # WebAssembly threads: begin / finish instead of one blocking call, plus the worker entry points
+
     def zf(self, key):
         return ZF[self.e[key]['fmt']]
 
@@ -228,7 +230,7 @@ class ZigGen(Gen):
             w(f'    lists{i}: v.FfnLists({ne}, {topk}),')
         w('};')
         w('const Ctx = struct {')
-        w('    pool: v.Pool, w: Weights, sh: Shared, priv: []*Priv,')
+        w('    pool: v.Pool, w: Weights, sh: Shared, priv: []*Priv, job: Job = undefined,')
         w('    kc: [NO][*]f32, vc: [NO][*]f32, cos: [*]const f32, sin: [*]const f32,')
         w('};')
         w('const Job = struct { c: *Ctx, ids: [*]const i32, T: usize, pos0: usize, want: bool, logits: [*]f32 };')
@@ -305,6 +307,30 @@ class ZigGen(Gen):
         w('    c.pool.start(n);')
         w('    return c;')
         w('}')
+        if self.mt:
+            w('export fn v0id_forward_begin(ctx: ?*anyopaque, ids: [*]const i32, t: c_int, pos0: c_int, want: c_int, logits: [*]f32) c_int {')
+            w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
+            w('    if (t < 1 or t > v.kMaxT or pos0 < 0 or pos0 + t > CAP) return 1; // out of range: nothing is touched')
+            w('    c.job = Job{ .c = c, .ids = ids, .T = @intCast(t), .pos0 = @intCast(pos0), .want = want != 0, .logits = logits };')
+            w('    c.pool.begin(trampoline, &c.job);')
+            w('    return 0;')
+            w('}')
+            w('export fn v0id_forward_finish(ctx: ?*anyopaque) void {')
+            w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
+            w('    c.pool.finish();')
+            w('}')
+            w('export fn v0id_worker_step(ctx: ?*anyopaque, tid: c_int) c_int {')
+            w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
+            w('    return if (c.pool.workerStep(@intCast(tid))) 1 else 0;')
+            w('}')
+            w('export fn v0id_pool_gen(ctx: ?*anyopaque) usize {')
+            w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
+            w('    return @intFromPtr(&c.pool.gen.raw);')
+            w('}')
+            w('export fn v0id_threads(ctx: ?*anyopaque) c_int {')
+            w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
+            w('    return @intCast(c.pool.n);')
+            w('}')
         w('export fn v0id_forward(ctx: ?*anyopaque, ids: [*]const i32, t: c_int, pos0: c_int, want: c_int, logits: [*]f32) c_int {')
         w('    const c: *Ctx = @ptrCast(@alignCast(ctx.?));')
         w('    if (t < 1 or t > v.kMaxT or pos0 < 0 or pos0 + t > CAP) return 1; // out of range: nothing is touched')

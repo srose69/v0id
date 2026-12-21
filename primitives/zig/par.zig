@@ -4,7 +4,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const base = @import("base.zig");
 const linux = std.os.linux;
-const has_threads = builtin.os.tag == .linux and !builtin.single_threaded; // WebAssembly (no futexes) runs on one thread
+const has_threads = builtin.os.tag == .linux and !builtin.single_threaded;
+/// WebAssembly with the atomics feature: the other threads are Web Workers started by JavaScript; they sleep in
+/// Atomics.wait on `gen` and call workerStep when it changes. The main thread splits a call into begin and finish so that
+/// JavaScript can wake them in between.
+const ext_threads = builtin.cpu.arch.isWasm() and !builtin.single_threaded; // WebAssembly (no futexes) runs on one thread
 
 // ------------------------------------------------------------------ thread pool
 const Padded = extern struct { v: std.atomic.Value(usize) align(64) };
@@ -30,7 +34,7 @@ pub const Pool = struct {
     const spin_limit: usize = 400_000; // ~10 ms of pause-spinning before a worker sleeps
 
     pub fn start(self: *Pool, n: usize) void {
-        self.n = if (n < 1 or !has_threads) 1 else n;
+        self.n = if (n < 1 or !(has_threads or ext_threads)) 1 else n;
         if (has_threads and self.n > 1) {
             self.threads = base.gpa.alloc(std.Thread, self.n - 1) catch |err| @panic(@errorName(err));
             for (self.threads, 0..) |*t, i| {
@@ -41,6 +45,11 @@ pub const Pool = struct {
 
     pub fn stop(self: *Pool) void {
         self.quit.store(true, .release);
+        if (ext_threads) {
+            self.quit.store(true, .release);
+            _ = self.gen.fetchAdd(1, .release);
+            return;
+        }
         if (!has_threads) return;
         _ = self.gen.fetchAdd(1, .release);
         _ = linux.futex_3arg(&self.gen.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
@@ -68,8 +77,35 @@ pub const Pool = struct {
         }
     }
 
+    /// WebAssembly threads: publish a job (the workers wake up when JavaScript notifies `gen`).
+    pub fn begin(self: *Pool, f: *const fn (*anyopaque, usize) void, arg: *anyopaque) void {
+        self.fn_ptr = f;
+        self.arg = arg;
+        self.done.store(0, .monotonic);
+        for (&self.counters) |*c| c.v.store(0, .monotonic);
+        _ = self.gen.fetchAdd(1, .release);
+    }
+
+    /// Runs thread 0's share of the job and waits for the workers.
+    pub fn finish(self: *Pool) void {
+        self.fn_ptr.?(self.arg.?, 0);
+        while (self.done.load(.acquire) != self.n - 1) std.atomic.spinLoopHint();
+    }
+
+    /// Called by worker `tid` after it saw `gen` change. Returns true when the pool is shutting down.
+    pub fn workerStep(self: *Pool, tid: usize) bool {
+        if (self.quit.load(.acquire)) return true;
+        self.fn_ptr.?(self.arg.?, tid);
+        _ = self.done.fetchAdd(1, .release);
+        return false;
+    }
+
     /// Runs f(arg, tid) on every thread (the caller is thread 0) and waits for all of them.
     pub fn run(self: *Pool, f: *const fn (*anyopaque, usize) void, arg: *anyopaque) void {
+        if (ext_threads and self.n > 1) {
+            self.begin(f, arg);
+            return self.finish();
+        }
         if (!has_threads or self.n == 1) return f(arg, 0);
         self.fn_ptr = f;
         self.arg = arg;

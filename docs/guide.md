@@ -210,12 +210,27 @@ exports `v0id_alloc` / `v0id_free` for buffers in its linear memory, and `v0id_c
 with the C ABI of the other backends; `loadModel` streams `weights.bin` into one allocation of that memory and the model
 reads it there, so the file is the memory (plus the KV cache).
 
-Two things differ from the native build, both inside the primitives: WebAssembly has no fused multiply-add, so `mad` is a
-multiply and an add (Zig would otherwise call a software `fmaf` and run 13 times slower), and no half-precision
-conversion, so `loadHalf` rearranges the bits of eight halves at once. Measured with Node 24 on the 33M model: fp32
-~1420 tokens/s decode and ~5700 prefill, fp16 ~560 / ~3600, NVFP4 ~520 / ~3300; one thread, because a page
-cannot spin barriers. The weights are 4 bytes per parameter in fp32, 2 in fp16 and about 0.6 in NVFP4, which is what
-the download costs. `Model.forward(ids, pos0)` throws a `RangeError` instead of running outside the context.
+Three things differ from the native build, all inside the primitives: WebAssembly has no fused multiply-add, so `mad` is a
+multiply and an add (Zig would otherwise call a software `fmaf` and run 13 times slower); there is no half-precision
+conversion, so `loadHalf` rearranges the bits of eight halves at once; and the allocator is a bump allocator over
+`memory.grow`, because the standard one does not work on shared memory (a model allocates only while it is created).
+
+*Threads.* The build for workers (`v0id-mt.wasm`: `+atomics`, shared imported memory, up to 2 GB) uses the same SPMD
+pool, spin barriers and `pfor` as the native Zig backend; only the thread start is different. `loadModel` creates one
+shared `WebAssembly.Memory`, instantiates the module on it, and starts a Web Worker per extra thread
+(`v0id-worker.js`), each with its own 1 MiB stack inside that memory (`__stack_pointer`). A forward call is split in two
+so JavaScript can wake the workers in between: `v0id_forward_begin` publishes the job and bumps the generation counter,
+`Atomics.notify` wakes the sleepers, `v0id_forward_finish` runs thread 0's share and waits for the others. Workers poll
+the counter for about a millisecond and then sleep in `Atomics.wait`, because tokens follow each other. This needs a
+cross-origin isolated page: serve it with `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp` (`serve.py` in the export does), otherwise `loadModel` uses `v0id.wasm` on
+one thread. Under Node it always works. `loadModel(url, { threads })` takes `'auto'` (the cores, up to 8), a number, or 1.
+
+Measured with Node 24 on the 33M model, fp32: one thread ~1340 tokens/s decode and ~5500 prefill, 2 threads ~1960 / ~9400,
+4 threads ~3080 / ~15 500, 8 threads ~3760 / ~17 700; in Chrome (headless, 8 workers) ~3200 / ~11 900. fp16 and NVFP4
+(one thread) run at ~560 and ~520 tokens/s decode. The weights are 4 bytes per parameter in fp32, 2 in fp16 and about 0.6
+in NVFP4, which is what the download costs. `Model.forward(ids, pos0)` throws a `RangeError` instead of running outside the
+context, and `Model.dispose()` stops the workers.
 
 ## 6. Numbers and limits
 

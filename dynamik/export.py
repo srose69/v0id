@@ -180,14 +180,18 @@ def export_web(model, cfg, meta, tokenizer_json, directory):
     out = str(directory)
     os.makedirs(out, exist_ok=True)
     shutil.copy(model.wasm, os.path.join(out, 'v0id.wasm'))
+    files = {'wasm': 'v0id.wasm', 'weights': 'weights.bin', 'tokenizer': 'tokenizer.json'}
+    if getattr(model, 'wasm_mt', None):
+        shutil.copy(model.wasm_mt, os.path.join(out, 'v0id-mt.wasm'))
+        files['wasm_mt'] = 'v0id-mt.wasm'
     model.layout.data.tofile(os.path.join(out, 'weights.bin'))
     with open(os.path.join(out, 'tokenizer.json'), 'w', encoding='utf-8') as stream:
         stream.write(tokenizer_json)
     with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
         json.dump({**meta, 'backend': 'wasm', 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len, 'max_tokens_per_call': 128,
-                   'weights_bytes': int(model.layout.data.nbytes), 'files': {'wasm': 'v0id.wasm', 'weights': 'weights.bin', 'tokenizer': 'tokenizer.json'}},
+                   'weights_bytes': int(model.layout.data.nbytes), 'files': files},
                   stream, indent=1)
     shutil.copy(os.path.join(ROOT, 'text', 'js', 'v0text.js'), out)
-    for name in ('v0id.js', 'v0id-chat.js', 'index.html', 'cli.mjs'):
+    for name in ('v0id.js', 'v0id-worker.js', 'v0id-chat.js', 'index.html', 'cli.mjs', 'serve.py'):
         shutil.copy(os.path.join(ROOT, 'web', name), out)
     return out

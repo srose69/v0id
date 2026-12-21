@@ -19,18 +19,26 @@ export fn v0id_free(p: [*]u8, n: usize) void {
     v.gpa.free(p[0..n]);
 }
 '''
+MT_FLAGS = ['-target', 'wasm32-freestanding', '-fno-entry', '-rdynamic', '-O', 'ReleaseFast', '-mcpu=generic+simd128+atomics+bulk_memory', '-fno-single-threaded',
+            '--import-memory', '--shared-memory', '--max-memory=2147483648', '--export=__stack_pointer', '--name', 'v0id-mt']
 FLAGS = ['-target', 'wasm32-freestanding', '-fno-entry', '-rdynamic', '-O', 'ReleaseFast', '-mcpu=generic+simd128', '-fsingle-threaded',
          '--name', 'v0id']
 
 
-def compile_wasm(cfg, layout, rebuild=False, bundle_path='.'):
-    """Path of the compiled module for this config (cached by source and compiler)."""
-    source = ZigGen(cfg, layout).generate() + EXTRA
+class MtGen(ZigGen):
+    mt = True
+
+
+def compile_wasm(cfg, layout, rebuild=False, bundle_path='.', threads=False):
+    """Path of the compiled module for this config (cached by source and compiler). threads=True builds the variant for
+    Web Workers: shared imported memory, atomics, begin/finish calls."""
+    flags = MT_FLAGS if threads else FLAGS
+    source = (MtGen if threads else ZigGen)(cfg, layout).generate() + EXTRA
     zig = zig_command()
     version = subprocess.run([*zig, 'version'], capture_output=True, text=True).stdout.strip()
-    key = digest(source, read_tree(PRIMITIVES, ('.zig',)), version, ' '.join(FLAGS))
+    key = digest(source, read_tree(PRIMITIVES, ('.zig',)), version, ' '.join(flags))
     folder = os.path.join(kernel_dir(bundle_path), f'wasm_{key}')
-    out = os.path.join(folder, 'v0id.wasm')
+    out = os.path.join(folder, 'v0id-mt.wasm' if threads else 'v0id.wasm')
     if rebuild or not os.path.exists(out):
         os.makedirs(folder, exist_ok=True)
         for name in os.listdir(PRIMITIVES):
@@ -38,7 +46,7 @@ def compile_wasm(cfg, layout, rebuild=False, bundle_path='.'):
                 shutil.copy(os.path.join(PRIMITIVES, name), os.path.join(folder, name))
         with open(os.path.join(folder, 'main.zig'), 'w', encoding='utf-8') as stream:
             stream.write(source)
-        done = subprocess.run([*zig, 'build-exe', *FLAGS, 'main.zig'], cwd=folder, capture_output=True, text=True)
+        done = subprocess.run([*zig, 'build-exe', *flags, 'main.zig'], cwd=folder, capture_output=True, text=True)
         if done.returncode:
             raise RuntimeError(f'zig build (wasm) failed:\n{done.stderr[-5000:]}')
     return out
@@ -47,10 +55,10 @@ def compile_wasm(cfg, layout, rebuild=False, bundle_path='.'):
 class WasmModel:
     """What the wasm backend builds: the module and the weights it expects. Nothing runs in Python; web/v0id.js (or
     web/cli.mjs under Node) loads them."""
-    def __init__(self, cfg, layout, wasm):
-        self.cfg, self.layout, self.wasm = cfg, layout, wasm
+    def __init__(self, cfg, layout, wasm, wasm_mt=None):
+        self.cfg, self.layout, self.wasm, self.wasm_mt = cfg, layout, wasm, wasm_mt
 
 
 def build(cfg, state, bundle_path, rebuild=False, **_):
     layout = Layout(cfg, state)
-    return WasmModel(cfg, layout, compile_wasm(cfg, layout, rebuild, bundle_path))
+    return WasmModel(cfg, layout, compile_wasm(cfg, layout, rebuild, bundle_path), compile_wasm(cfg, layout, rebuild, bundle_path, threads=True))
