@@ -65,12 +65,12 @@ P.S: I❤️⭐️
 
 **Runtimes**
 - Kernels generated from the config for exactly that model: layers unrolled, sizes, formats and weight offsets baked in, compiled once and cached next to the bundle.
-- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `go` (no cgo, no assembly), `wasm` (the Zig kernels in a browser, SIMD128), `php`.
+- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `go` (no cgo, no assembly), `java` (Java SE, optional Vector API), `javame` (a MIDlet for feature phones: CLDC 1.1 + MIDP 2.0), `wasm` (the Zig kernels in a browser, SIMD128), `php`.
 - fp16 is converted in registers; NVFP4 is multiplied straight from the packed codes, never expanded.
 - PHP backend: matrix products through FFI to a CBLAS library (OpenBLAS or the system BLAS), a pure-PHP fallback, worker processes with shared memory.
 - `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI. With `--backend go` it writes a ready Go module instead: the model as a Go package, the text layer, the weights and a chat program.
 - `chat.py --export DIR --backend wasm`: a folder of static files; `<v0id-chat src="DIR/">` runs the model in a web page, no server code, nothing leaves the browser.
-- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`), Go (`text/go`) and JavaScript (`text/js`), tested against the Python implementation.
+- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`), Go (`text/go`), JavaScript (`text/js`) and Java (`text/java`, also the CLDC subset for phones), tested against the Python implementation.
 - Out-of-range calls return an error code and touch no memory; long prompts are split into chunks.
 - Chat, raw continuation, `--bench` and `--info` from one entry point.
 
@@ -195,7 +195,7 @@ What a layer can be:
 | `ffn` | `swimglu` (one shared weight, four binary masks), or `moe` (`experts`, `top_k`, optional `shared` expert, aux-loss-free balancing) |
 | stem | `dim`, factorized `embedding_dim` with a tied head, `ple_dim` per-layer embeddings, `residual` (`mhc` / `gate` / `plain`), `rope` (`default` / `yarn`), `context_len` |
 
-Every key and constraint, and thirteen ready configs (from a 1M nano to a 135M MoE, a KV split three ways, sparse
+Every key and constraint, and fourteen ready configs (from a 0.24M one for feature phones through a 1M nano to a 135M MoE, a KV split three ways, sparse
 attention, depth by looping, NVFP4-shaped): [docs/config.md](docs/config.md). The math and the machinery:
 [docs/guide.md](docs/guide.md).
 
@@ -213,6 +213,26 @@ python pack.py runs/sft/best.pt -o model.srs        # --dtype fp16 | nvfp4 | aut
 python chat.py model.srs                            # --backend cpp|zig|cuda, --message, --prompt, --bench
 python chat.py model.srs --export dist/             # libv0id.so + weights.bin + v0id.h
 ```
+
+## On a feature phone
+
+```bash
+python chat.py pocket.srs --backend javame --export phone/        # pocket.srs: a model from models/configs/v0id-pocket.yaml
+python phone/build.py phone/                                      # -> phone/V0id.jar + V0id.jad   (a JDK 8+ and Maven Central access, once)
+```
+
+`V0id.jar` is a MIDlet for **Java ME, CLDC 1.1 + MIDP 2.0**: the model, the tokenizer, the sampler and a small chat screen in one
+JAR (weights and tokenizer inside it), class files version 47 with CLDC StackMaps. The build compiles against the real
+CLDC/MIDP API stubs, scans the bytecode for library members a phone does not have (`Math.exp`, `StringBuilder`, collections: the
+stubs let those through, the scan does not), and runs ProGuard with `-microedition`. A phone has a heap of 1-4 MB, so the model has
+to be small: the shipped `v0id-pocket` (0.24M parameters) is about 0.5 MB in fp16 and 0.6 MB with the tokenizer in the JAR; the
+weights stay in one `byte[]` and every matrix is decoded a row at a time. The kernels, the tokenizer and the sampler are the same
+files as the desktop Java ones, written in the CLDC subset.
+
+What is verified: the generated code and the post-processed bytecode (version 47) compute the model like PyTorch on a JVM, the
+text layer matches the reference, the build gate rejects what CLDC lacks. What is not: the MIDlet has not been run on a phone or
+an emulator (there is no display here), so the screen code is unexercised and the speed on real hardware is unmeasured; expect
+seconds per token on an old handset.
 
 ## In a web page
 
@@ -260,6 +280,8 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
 | `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
+| `java` | works | Java SE 8+: no native code, a thread pool, f32/f16 matrices optionally expanded; the Vector API for the dot product when the JDK has it; exports as sources + a chat program | **1040** (1 thread: 216); with Vector API **1540** (1 thread: 323) | 4300 (Vector API: 7900) | i5-14600KF, 8 threads, JDK 17 |
+| `javame` | works (not run on a phone) | the same kernels in the CLDC 1.1 subset, one thread, weights read in place from the JAR; builds a preverified MIDlet | desktop JVM only: ~135 (33M model) | | see the section on feature phones |
 | `wasm` | works | the Zig kernels as WebAssembly SIMD128, loaded by `<v0id-chat>`; Web Workers on shared memory when the page is cross-origin isolated, one thread otherwise | **3760** (1 thread: 1420; fp16: 560, NVFP4: 520, 1 thread) | 17 700 (1 thread: 5700) | Node 24 (V8), i5-14600KF, 8 workers |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
@@ -308,7 +330,7 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest` (194 tests, about a minute: they run on 4 workers through pytest-xdist, `-n 0` for one process); with
+Tests: `pytest` (224 tests, about a minute: they run on 4 workers through pytest-xdist, `-n 0` for one process); with
 `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is
 checked against the PyTorch model on every layer layout; a new backend joins by adding its name to `BACKENDS` in
 `tests/test_runtime.py`, and a new language port of the text layer by reading `tests/text_fixtures.py`. Kernel builds take a

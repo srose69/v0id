@@ -85,6 +85,9 @@ def test_qat_model_packs_losslessly_and_runs_on_cpu(tmp_path, tokenizer):
     np.testing.assert_allclose(zig.run(ids[0].tolist()), expected[-1], atol=1e-5)    # Zig reads the packed codes too
     go = dynamik.create('go', config_from_dict(cfg), state, str(tmp_path / 'q.srs'), threads=3)
     np.testing.assert_allclose(go.run(ids[0].tolist()), expected[-1], atol=1e-5)      # so does Go
+    for flavor in ('java', 'javame'):                                                 # and Java, SE and ME
+        java = dynamik.create(flavor, config_from_dict(cfg), state, str(tmp_path / 'q.srs'), threads=3)
+        np.testing.assert_allclose(java.run(ids[0].tolist()), expected[-1], atol=1e-5)
     from .test_wasm import NODE, wasm_prefill
     if NODE:                                                                         # and WebAssembly, decoded with integer ops
         wasm = dynamik.create('wasm', config_from_dict(cfg), state, str(tmp_path / 'q.srs'))

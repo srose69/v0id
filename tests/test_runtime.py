@@ -45,10 +45,21 @@ def _go_available():
         return False
 
 
+def _java_available():
+    try:
+        from dynamik.java import javac_command
+        javac_command()
+        return True
+    except Exception:
+        return False
+
+
 BACKENDS = ['cpp', pytest.param('zig', marks=pytest.mark.skipif(not _zig_available(), reason='needs zig (pip install ziglang)')),
             pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA')),
             pytest.param('php', marks=pytest.mark.skipif(not _php_available(), reason='needs php-cli')),
-            pytest.param('go', marks=pytest.mark.skipif(not _go_available(), reason='needs go'))]
+            pytest.param('go', marks=pytest.mark.skipif(not _go_available(), reason='needs go')),
+            pytest.param('java', marks=pytest.mark.skipif(not _java_available(), reason='needs a JDK')),
+            pytest.param('javame', marks=pytest.mark.skipif(not _java_available(), reason='needs a JDK'))]
 
 
 def variant(name):

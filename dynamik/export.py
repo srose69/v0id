@@ -48,6 +48,8 @@ def export_runtime(session, cfg, meta, tokenizer_json, directory, backend):
         return export_go(session, cfg, meta, tokenizer_json, directory)
     if backend == 'wasm':
         return export_web(session, cfg, meta, tokenizer_json, directory)
+    if backend in ('java', 'javame'):
+        return export_java(session, cfg, meta, tokenizer_json, directory, backend == 'javame')
     os.makedirs(directory, exist_ok=True)
     library = os.path.join(directory, 'libv0id.so')
     shutil.copy(session.lib_path, library)
@@ -194,4 +196,54 @@ def export_web(model, cfg, meta, tokenizer_json, directory):
     shutil.copy(os.path.join(ROOT, 'text', 'js', 'v0text.js'), out)
     for name in ('v0id.js', 'v0id-worker.js', 'v0id-chat.js', 'index.html', 'cli.mjs', 'serve.py'):
         shutil.copy(os.path.join(ROOT, 'web', name), out)
+    return out
+
+
+def export_java(session, cfg, meta, tokenizer_json, directory, me):
+    """Java sources: the model (v0id), the text layer (v0text), weights.bin, tokenizer.bin and, for Java SE, a chat program;
+    for Java ME (feature phones) a MIDlet, the resources of its JAR and build.py, which makes the .jar and .jad."""
+    from . import ROOT
+    from .tokbin import tokenizer_bin
+    out = str(directory)
+    for name, text in session.package.items():
+        # the SIMD dot product needs --add-modules jdk.incubator.vector to compile: kept apart, build.sh adds it when it can
+        path = os.path.join(out, 'src-vector' if name.endswith('VectorDot.java') else 'src', name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+    os.makedirs(os.path.join(out, 'src', 'v0text'), exist_ok=True)
+    text_dir = os.path.join(ROOT, 'text', 'java', 'v0text')
+    for name in sorted(os.listdir(text_dir)):
+        if name.endswith('.java'):
+            shutil.copy(os.path.join(text_dir, name), os.path.join(out, 'src', 'v0text', name))
+    blob, tokenizer = session.layout.data, tokenizer_bin(tokenizer_json)
+    info = {**meta, 'backend': 'javame' if me else 'java', 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len,
+            'max_tokens_per_call': 128, 'weights_bytes': int(blob.nbytes), 'tokenizer_bytes': len(tokenizer)}
+    if me:
+        os.makedirs(os.path.join(out, 'res'), exist_ok=True)
+        shutil.copy(os.path.join(ROOT, 'text', 'java', 'demo', 'V0idMidlet.java'), os.path.join(out, 'src', 'V0idMidlet.java'))
+        shutil.copy(os.path.join(ROOT, 'dynamik', 'javame.py'), os.path.join(out, 'build.py'))
+        blob.tofile(os.path.join(out, 'res', 'weights.bin'))
+        with open(os.path.join(out, 'res', 'tokenizer.bin'), 'wb') as stream:
+            stream.write(tokenizer)
+    else:
+        shutil.copy(os.path.join(ROOT, 'text', 'java', 'demo', 'Chat.java'), os.path.join(out, 'src', 'Chat.java'))
+        blob.tofile(os.path.join(out, 'weights.bin'))
+        with open(os.path.join(out, 'tokenizer.bin'), 'wb') as stream:
+            stream.write(tokenizer)
+        with open(os.path.join(out, 'tokenizer.json'), 'w', encoding='utf-8') as stream:
+            stream.write(tokenizer_json)
+        with open(os.path.join(out, 'build.sh'), 'w', encoding='utf-8') as stream:
+            stream.write('''#!/bin/sh
+# Java 8 or newer.   ./build.sh && java -cp classes Chat --message "hello"
+# With the Vector API (jdk.incubator.vector, JDK 16+) the dot products run on SIMD vectors, about twice as fast:
+#                    java --add-modules jdk.incubator.vector -cp classes Chat --message "hello"
+mkdir -p classes && javac -nowarn -d classes $(find src -name '*.java') || exit 1
+if [ -d src-vector ] && java --list-modules | grep -q jdk.incubator.vector; then
+  javac -nowarn --add-modules jdk.incubator.vector -cp classes -d classes $(find src-vector -name '*.java') && echo "built with the Vector API: run java with --add-modules jdk.incubator.vector"
+fi
+''')
+        os.chmod(os.path.join(out, 'build.sh'), 0o755)
+    with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
+        json.dump(info, stream, indent=1)
     return out

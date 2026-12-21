@@ -69,3 +69,24 @@ def build(lib, trained, tok, seed=1):
                     'draws': [T.draw(lib, [1.0] * 4, [], 1.0, 0.5, 0, r) for _ in range(200)]})
     fixtures['sample'] = samples
     return fixtures
+
+
+def to_lines(fx):
+    """The fixtures as tab-separated lines (strings in hex, floats as their bit patterns): what ports without a JSON parser read."""
+    import struct
+    bits = lambda x: format(struct.unpack('>I', struct.pack('>f', x))[0], '08x')
+    csv = lambda xs: ','.join(str(x) for x in xs)
+    lines = []
+    for text, ids in fx['encode']:
+        lines.append(f'ENC\t{text.encode().hex()}\t{csv(ids)}')
+    for ids, b64 in fx['decode']:
+        lines.append(f'DEC\t{csv(ids)}\t{base64.b64decode(b64).hex()}')
+    for c in fx['chat']:
+        lines.append(f"CHAT\t{c['cap']}\t{csv(c['ids']) if c['ids'] is not None else '-'}\t{csv(int(m['assistant']) for m in c['messages'])}\t"
+                     + ','.join(m['text'].encode().hex() for m in c['messages']))
+    for r in fx['rng']:
+        lines.append(f"RNG\t{r['seed']}\t{','.join(r['next'])}")
+    for s in fx['sample']:
+        lines.append(f"SAMPLE\t{bits(s['temperature'])}\t{bits(s['top_p'])}\t{s['top_k']}\t{s['seed']}\t{','.join(bits(x) for x in s['logits'])}\t"
+                     f"{csv(s['banned'])}\t{csv(s['draws'])}")
+    return '\n'.join(lines) + '\n'

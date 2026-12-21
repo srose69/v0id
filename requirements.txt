@@ -3,7 +3,7 @@ numpy
 tokenizers
 pyyaml
 
-# runtime: cpp backend needs g++ / clang++; zig backend: pip install ziglang; php backend: php-cli 8.x (JIT: opcache); go backend: Go 1.21+; cuda backend: nvcc and g++ <= 12; rust: planned
+# runtime: cpp backend needs g++ / clang++; zig backend: pip install ziglang; php backend: php-cli 8.x (JIT: opcache); go backend: Go 1.21+; java / javame backends: a JDK 8+ (Vector API: 16+; the phone build also needs Maven Central once); cuda backend: nvcc and g++ <= 12; rust: planned
 # optional
 # mlops-optimizers + nvfp4effma   --optim adamw on CUDA via mlops, --optim adamwqat (NVFP4 QAT), pack --dtype nvfp4
 # muon-optimizer                  --optim muon on torch < 2.9 (torch >= 2.9 uses torch.optim.Muon)

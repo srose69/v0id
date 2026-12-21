@@ -200,6 +200,30 @@ i5-14600KF it decodes ~1250 tokens/s (395 with one), a quarter of the C++ backen
 the obvious next step and fits next to the Go code as a build-tagged file. `Forward` returns `ErrRange` instead
 of touching memory for a call outside `[0, ContextLen)` or with more than `MaxTokensPerCall` tokens.
 
+### Java: desktops, embedded and feature phones
+
+Two flavors are generated from one set of kernels (`primitives/java`, written in the CLDC 1.1 subset: no generics, no collections,
+no `Math.exp` / `tanh`, no string concatenation) and one generator (`dynamik/java.py`):
+
+* **`--backend java`** (Java SE 8+): a pool of threads with spin barriers like the other backends (`primitives/java-se`), optional
+  expansion of f32 / f16 matrices into `float[]` (4 bytes per weight, faster), and an optional SIMD dot product through the Vector
+  API (`primitives/java-vector`, needs `--add-modules jdk.incubator.vector`, JDK 16+; the class is found by name at start, so the
+  program runs without it). The export is a folder of sources (`src/v0id`, `src/v0text`, `src/Chat.java`), `weights.bin`,
+  `tokenizer.bin` and `build.sh`; `./build.sh && java -cp classes Chat --message "hello"`. API: `new Model(bytes, threads)`,
+  `model.forward(int[] ids, int pos0, boolean wantLogits, float[] logits)`, and `v0text` for the rest (`Tokenizer.chatPrompt`,
+  `Generate.run`, `Sampler`, `Rng`). On the 33M model on an i5-14600KF: ~216 tokens/s on one thread and ~1040 on eight, ~323 and
+  ~1540 with the Vector API; the prefill ~975 and ~4300, with the Vector API ~1740 and ~7900.
+* **`--backend javame`** (CLDC 1.1 + MIDP 2.0, feature phones): one thread, no expansion, the weights read in place from one
+  `byte[]`. The export has `src/`, `res/` (`weights.bin`, `tokenizer.bin`), the `V0idMidlet` chat screen and `build.py`, which
+  needs only Python and a JDK: javac against the CLDC/MIDP stubs, a scan of the class files for library members CLDC does not
+  have, ProGuard `-microedition` (preverify, class version 1.3, shrink, obfuscate), the JAR with its resources and the JAD. Tools
+  come from Maven Central (SHA-1 checked) and are cached in `~/.cache/v0id/jme`.
+
+`tokenizer.bin` (`dynamik/tokbin.py`) is the tokenizer in a form a phone reads without a JSON parser: the byte of every token, the
+ids of the merges and the Unicode ranges of `\p{L}` and `\p{N}`, so the pre-tokenizer is exact on every code point. Both
+flavors are compared with PyTorch on every layer layout, in fp32, fp16 and NVFP4; the text layer against the Python reference on the
+same fixtures as the other languages.
+
 ### In a web page (WebAssembly)
 
 `chat.py MODEL.srs --backend wasm --export DIR` compiles the Zig kernels (`primitives/zig`, the same files as the native

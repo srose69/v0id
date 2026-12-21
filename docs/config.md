@@ -133,4 +133,5 @@ the smaller ones. `vocab_size` is replaced by the tokenizer's size when `train.p
 | `v0id-attn-light` | 28M | attention in 2 of 8 layers, FFN-only recurrent layers between |
 | `v0id-base-100m` | 103M | general base model: MoE every third block, K/V sharing, YaRN to 8k |
 | `v0id-moe-wide` | 135M | 16 experts, top-2, shared experts, mHC, YaRN ×2 |
+| `v0id-pocket` | 0.24M | for feature phones (Java ME): 2k vocabulary, 3 layers, about 0.5 MB in fp16; see the README |
 | `v0id-test` | 0.17M | every feature at toy size; the tests and smoke runs load it |

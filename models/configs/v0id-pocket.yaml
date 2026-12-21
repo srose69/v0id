@@ -1,0 +1,22 @@
+# ~0.3M parameters: a model that fits a feature phone (Java ME, CLDC 1.1): about 0.6 MB of weights in fp16, a 2k vocabulary,
+# one thread, plain residual, no per-layer embeddings, K/V computed once and shared by the next block, a looped FFN at the end.
+# On a phone with a 2-4 MB heap the weights stay in the JAR's byte array and every matrix is decoded a row at a time.
+arch: v0id
+name: v0id-pocket
+vocab_size: 2048
+context_len: 256
+dim: 64
+embedding_dim: 32
+ple_dim: null
+rope: {type: default}
+residual: {type: plain}
+layers:
+  - type: block
+    attn: {heads: 2, kv_heads: 1, head_dim: 32, window: 64}
+    ffn:  {kind: swimglu, hidden: 128}
+  - type: block
+    attn: {heads: 2, kv_heads: 1, head_dim: 32, window: 64, kv_from: 0}
+    ffn:  {kind: swimglu, hidden: 128}
+  - type: recurrent
+    ffn:  {kind: swimglu, hidden: 128}
+    loops: 2
