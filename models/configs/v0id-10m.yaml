@@ -1,0 +1,57 @@
+# ~10M parameters, every feature of the architecture in one small model, shaped for NVFP4 quantization-aware training
+# (--optim adamwqat): every width that feeds a matrix is a multiple of 64, so every attention, FFN, per-layer-embedding and
+# expert matrix is quantized (only the router, tables, norms and mHC stay dense).
+#
+#   mHC residual (4 streams)         YaRN rope (trained at 512, usable to 1024)      per-layer embeddings (off in layer 3)
+#   layer 0  gated two-timescale attention [64, 512]   MoE: 8 experts, top-2, + a shared expert
+#   layer 1  K/V of layer 0, window 128                SwiMGLU; sees every 2nd token (offset 1), skips the rest
+#   layer 2  gated three-timescale attention [32, 128, 512], own K/V   MoE: 8 experts, top-2; sparse-KV: every 2nd token writes K/V
+#   layer 3  K/V of layer 2, window 256                SwiMGLU, no per-layer embedding read
+#   layer 4  recurrent: one SwiMGLU applied 3 times (the same weights) for depth without parameters
+arch: v0id
+name: v0id-10m
+vocab_size: 2048
+context_len: 1024
+dim: 256
+embedding_dim: 64
+ple_dim: 64
+rope: {type: yarn, factor: 2.0}
+residual: {type: mhc, streams: 4, sinkhorn_iters: 20}
+layers:
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [64, 512]}
+    ffn:  {kind: moe, hidden: 256, experts: 8, top_k: 2, shared: true}
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 128, kv_from: 0}
+    ffn:  {kind: swimglu, hidden: 384}
+    keep: {every: 2, offset: 1, mode: skip}
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [32, 128, 512]}
+    ffn:  {kind: moe, hidden: 256, experts: 8, top_k: 2}
+    keep: {every: 2, offset: 0, mode: attn}
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 256, kv_from: 2}
+    ffn:  {kind: swimglu, hidden: 384}
+    ple: false
+  - type: recurrent
+    ffn:  {kind: swimglu, hidden: 384}
+    loops: 3
+
+# Training settings: defaults for train.py, a flag on the command line wins (device, output folder and data stay flags).
+# 2000 steps x 4 x 4 blocks x 512 tokens is about 800 passes over the 20k tokens of docs/ + README.md: the model learns them by heart.
+train:
+  optim: adamwqat           # NVFP4 quantization-aware training
+  steps: 2000
+  warmup: 100
+  batch_size: 4             # microbatch (blocks)
+  grad_accum: 4             # 16 blocks per optimizer step
+  block_size: 512           # tokens per training block: YaRN's original length, context_len / factor
+  lr: 1.0e-3
+  weight_decay: 0.01
+  clip: 1.0
+  validation_fraction: 0.1
+  eval_every: 100
+  eval_examples: 0          # 0 = the whole validation set (it is a few blocks)
+  patience: 20
+  log_every: 25
+  seed: 42

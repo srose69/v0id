@@ -21,3 +21,20 @@ layers:
   - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 8192}, ffn: {kind: moe, hidden: 512, experts: 8, top_k: 2, shared: true}}
   - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 8192, kv_from: 8}, ffn: {kind: swimglu, hidden: 1024}}
   - {type: recurrent, ffn: {kind: swimglu, hidden: 1024}, loops: 2}
+
+# Training settings: defaults for train.py (a 100M model: smaller microbatches (memory), a longer warmup and a lower learning rate); a flag on the command line wins. Starting points, not tuned;
+# the device, the output folder, the data and --init stay flags.
+train:
+  optim: adamw
+  steps: 10000
+  warmup: 500
+  batch_size: 2
+  grad_accum: 8
+  lr: 5.0e-4
+  weight_decay: 0.01
+  clip: 1.0
+  validation_fraction: 0.02
+  eval_every: 250
+  patience: 8
+  log_every: 25
+  seed: 42

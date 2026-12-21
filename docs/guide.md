@@ -229,8 +229,9 @@ a shard (read, process, forward, relay the answer), `ShardClient` has the signat
 two streams: sockets in the tests and the desktop runner, `Connector.open("socket://...")` in the MIDlets (any GCF URL works).
 `V0idWeights` loads the weights from the JAR or the record store (RMS) into one `byte[]`, or receives them once (op 3) and stores them.
 
-**Offload** (ME flavor and shards): the weight blob is cut into segments (`JavaGen.segments`: the token tables, the per-layer embeddings, one per layer;
-the tiny head and tables are read once at start). The generated `Model` / `Shard` has two constructors, `(byte[])` for all weights in RAM and
+**Offload** (ME flavor and shards): the weight blob is cut into segments (`JavaGen.segments`: the token embedding, the PLE projection, one per layer;
+the tiny head and tables are read once at start). The PLE token table is no segment: `Mat.streamed` reads the one row `gather` needs straight from
+the `WeightSource` (f32 or f16; an NVFP4 table is not supported, and a plain NVFP4 pack stores the tables as f32, so pack for phones with `--half-dense`). The generated `Model` / `Shard` has two constructors, `(byte[])` for all weights in RAM and
 `(WeightSource)`; a source that is not an `ArraySource` is read through one `byte[] lb` of `OFFLOAD_BUFFER` bytes (the largest segment): every
 `Mat` is built with offsets relative to its segment, `load(k)` before a layer refills `lb` from `SEG_START[k]` unless that segment is already
 there, and small f32 matrices (gates, routers, the head's dense layer) are copied to `float[]` so they do not depend on the buffer. RAM mode is the

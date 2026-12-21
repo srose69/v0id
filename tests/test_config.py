@@ -72,3 +72,44 @@ def test_keep_schedule_is_validated():
         data['layers'][0]['keep'] = keep
         with pytest.raises(ValueError, match='keep'):
             config_from_dict(data)
+
+
+# ---- the `train:` section of a model YAML: defaults for train.py
+
+CONFIGS = sorted((ROOT / 'models' / 'configs').glob('*.yaml'))
+
+
+def train_args(monkeypatch, *argv):
+    import sys
+    import train
+    monkeypatch.setattr(sys, 'argv', ['train.py', '--pt', 'corpus', *map(str, argv)])
+    return train.parse_args()
+
+
+def test_the_train_section_is_not_part_of_the_model():
+    from models.config import train_section
+    path = ROOT / 'models' / 'configs' / 'v0id-10m.yaml'
+    assert train_section(path)['optim'] == 'adamwqat' and 'train' not in config_to_dict(load_config(path))
+    assert load_config(path) == load_config({k: v for k, v in __import__('yaml').safe_load(path.read_text()).items() if k != 'train'})
+    assert train_section(ROOT / 'models' / 'configs' / 'v0id-pocket.yaml')['steps'] == 5000
+
+
+@pytest.mark.parametrize('path', CONFIGS, ids=lambda p: p.stem)
+def test_every_shipped_config_has_valid_training_defaults(monkeypatch, path):
+    args = train_args(monkeypatch, '--config', path)
+    assert 0 <= args.warmup < args.steps and args.lr > 0
+    assert args.batch_size * args.grad_accum == (2 if path.stem == 'v0id-test' else 16)          # blocks per optimizer step
+    assert args.optim == ('adamwqat' if path.stem in ('v0id-q4', 'v0id-10m') else 'adamw')
+
+
+def test_a_flag_beats_the_yaml_and_the_rest_comes_from_it(monkeypatch):
+    args = train_args(monkeypatch, '--config', ROOT / 'models' / 'configs' / 'v0id-10m.yaml', '--steps', 7, '--warmup', 3, '--lr', '2e-3')
+    assert (args.steps, args.warmup, args.lr) == (7, 3, 2e-3)
+    assert (args.optim, args.batch_size, args.grad_accum, args.validation_fraction) == ('adamwqat', 4, 4, 0.1)
+
+
+def test_a_misspelled_training_key_is_an_error_not_a_silent_default(monkeypatch, tmp_path):
+    text = (ROOT / 'models' / 'configs' / 'v0id-pocket.yaml').read_text().replace('  steps: 5000', '  stepz: 5000')
+    (tmp_path / 'bad.yaml').write_text(text)
+    with pytest.raises(SystemExit):
+        train_args(monkeypatch, '--config', tmp_path / 'bad.yaml')

@@ -158,18 +158,32 @@ def config_to_dict(cfg):
     return asdict(cfg)
 
 
-def load_config(source, **overrides):
-    """source: path to .yaml/.json, YAML text, dict or ModelConfig. Top-level overrides win."""
+def _read(source):
     if isinstance(source, ModelConfig):
-        data = config_to_dict(source)
-    elif isinstance(source, dict):
-        data = dict(source)
-    else:
-        text = Path(source).read_text(encoding='utf-8') if Path(str(source)).suffix in (
-            '.yaml', '.yml', '.json') and Path(source).exists() else str(source)
-        data = yaml.safe_load(text)
+        return config_to_dict(source)
+    if isinstance(source, dict):
+        return dict(source)
+    text = Path(source).read_text(encoding='utf-8') if Path(str(source)).suffix in (
+        '.yaml', '.yml', '.json') and Path(source).exists() else str(source)
+    return yaml.safe_load(text)
+
+
+def load_config(source, **overrides):
+    """source: path to .yaml/.json, YAML text, dict or ModelConfig. Top-level overrides win.
+    The optional `train:` section is not part of the model: see train_section()."""
+    data = _read(source)
+    data.pop('train', None)
     data.update(overrides)
     return config_from_dict(data)
+
+
+def train_section(source):
+    """The `train:` section of a model YAML (batch size, learning rate, steps...): defaults for train.py, which command-line flags override."""
+    data = _read(source)
+    section = data.get('train') or {}
+    if not isinstance(section, dict):
+        raise ValueError('train: must be a mapping')
+    return dict(section)
 
 
 def _positive(value, name):

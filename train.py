@@ -21,6 +21,7 @@ from tokenizers import Tokenizer
 from torch.nn import functional as F
 
 from models import build_model, config_to_dict, load_config
+from models.config import train_section
 from training import data as D
 from training.logging import RunLogger
 from training.optim import OPTIMIZERS, build_optimizer
@@ -66,6 +67,15 @@ def parse_args():
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--threads', type=int, default=2)
     p.add_argument('--log-json', action='store_true')
+    # the `train:` section of the model YAML supplies defaults (a flag on the command line wins)
+    early = argparse.ArgumentParser(add_help=False)
+    early.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
+    section = train_section(early.parse_known_args()[0].config)
+    allowed = {a.dest for a in p._actions} - {'help', 'pt', 'sft', 'tgx', 'tgx_target', 'tgx_top', 'tgx_context', 'config', 'init', 'tokenizer',
+                                               'vocab_size', 'out', 'device', 'log_json'}
+    if set(section) - allowed:
+        p.error(f'train: unknown keys {sorted(set(section) - allowed)}; allowed: {sorted(allowed)}')
+    p.set_defaults(**section)
     args = p.parse_args()
     if min(args.steps, args.batch_size, args.grad_accum, args.eval_every, args.log_every, args.threads) < 1 \
             or not 0 <= args.warmup < args.steps or args.patience < 0:

@@ -11,6 +11,17 @@ kernels are produced from the config, not written for a fixed shape.
 
 P.S: I❤️⭐️
 
+## License
+
+v0id is licensed under the **Apache License 2.0 with Commons Clause 1.0**.
+See [LICENSE](LICENSE) for the full terms.
+
+This is a **source-available** project, not OSI-approved open source. Commons Clause
+restricts selling products or services whose value derives entirely or substantially
+from v0id's functionality, including qualifying paid hosting and support services.
+It does not prohibit all commercial use. Required license and attribution notices
+must include Commons Clause.
+
 <details>
 <summary><b>Features</b></summary>
 
@@ -195,7 +206,7 @@ What a layer can be:
 | `ffn` | `swimglu` (one shared weight, four binary masks), or `moe` (`experts`, `top_k`, optional `shared` expert, aux-loss-free balancing) |
 | stem | `dim`, factorized `embedding_dim` with a tied head, `ple_dim` per-layer embeddings, `residual` (`mhc` / `gate` / `plain`), `rope` (`default` / `yarn`), `context_len` |
 
-Every key and constraint, and fourteen ready configs (from a 0.24M one for feature phones through a 1M nano to a 135M MoE, a KV split three ways, sparse
+Every key and constraint, and fifteen ready configs (from a 0.24M one for feature phones through a 1M nano to a 135M MoE, a KV split three ways, sparse
 attention, depth by looping, NVFP4-shaped): [docs/config.md](docs/config.md). The math and the machinery:
 [docs/guide.md](docs/guide.md).
 
@@ -207,7 +218,8 @@ pip install -r requirements.txt
 python train.py --pt corpus/ --config models/configs/v0id-33m.yaml --out runs/pt
 python train.py --sft dialogues.jsonl --init runs/pt/best.pt --out runs/sft
 python train.py --sft result.json --tgx --tgx-target user123 user456 --init runs/pt/best.pt   # Telegram export, two people
-# 4-bit weights, trained as 4-bit: add  --optim adamwqat   (mlops-optimizers, CUDA)
+# batch size, steps, learning rate...: the `train:` section of the model YAML (docs/config.md); a flag overrides it
+# 4-bit weights, trained as 4-bit: add  --optim adamwqat   (mlops-optimizers, CUDA), or use v0id-q4 / v0id-10m, whose YAML says so
 
 python pack.py runs/sft/best.pt -o model.srs        # --dtype fp16 | nvfp4 | auto
 python chat.py model.srs                            # --backend cpp|zig|cuda, --message, --prompt, --bench
@@ -220,6 +232,17 @@ python chat.py model.srs --export dist/             # libv0id.so + weights.bin +
 python chat.py pocket.srs --backend javame --export phone/        # pocket.srs: a model from models/configs/v0id-pocket.yaml
 python phone/build.py phone/                                      # -> phone/V0id.jar + V0id.jad   (a JDK 8+ and Maven Central access, once)
 ```
+
+To see words on the screen instead of noise, train a small model on this repository's own docs, with NVFP4 quantization-aware training. `v0id-10m` (10.2M parameters,
+every feature of the architecture) packs to 5 MiB, needs a 1.3 MiB offload buffer, and takes about 25 minutes on one GPU:
+
+```bash
+python train.py --pt docs README.md --config models/configs/v0id-10m.yaml --device cuda:0 --out runs/10m-docs     # batch, steps, optimizer: the `train:` section of the YAML
+python pack.py runs/10m-docs/best.pt -o 10m.srs --half-dense      # QAT -> NVFP4 layers, fp16 token tables (without --half-dense the tables stay fp32: a bigger file)
+python chat.py 10m.srs --prompt "## On a feature phone"           # a quick look; then --backend javame --export phone/ as above
+```
+
+The corpus is about 20 thousand tokens, so the model learns the docs by heart: that is enough for screenshots, not a measure of quality.
 
 `V0id.jar` is a MIDlet for **Java ME, CLDC 1.1 + MIDP 2.0**: the model, the tokenizer, the sampler and a small chat screen in one
 JAR (weights and tokenizer inside it), class files version 47 with CLDC StackMaps. The build compiles against the real
@@ -247,7 +270,12 @@ Two ways, and they combine. **Offload**: the weights stay in the record store (R
 single buffer, the size of the largest group of weights in use at a time (one layer, the token table), is refilled from it as the layers run; the
 MIDlet switches to this by itself when the free heap is smaller than the blob (or with the JAD attribute `Weights-Offload: true`). The price is the
 reads: in MicroEmulator, whose RMS is a fast file, the pocket model runs ~1580 tok/s from RAM and ~1400 tok/s offloaded; on a phone the record store
-is far slower, so measure it there. **Shards**, below, spread the layers over several devices.
+is far slower, so measure it there. The per-layer embedding (PLE) table is never loaded whole: its rows are read from the source one token at a time.
+The 33M model packed with `python pack.py CKPT --dtype nvfp4 --half-dense` (NVFP4 layers, fp16 token tables) is a 39.7 MiB blob and needs a **2.15 MiB**
+buffer; without `--half-dense` the NVFP4 pack keeps the tables in fp32 and is *bigger* (73.7 MiB) than the fp16 one (47.7 MiB), so use it for phones. It gives
+the same logits as the C++ backend (diff 7e-6) in RAM and offloaded; on a desktop JVM, one thread, ~149 tok/s from RAM and ~128 offloaded (the source was a
+copy in RAM, so this is the cost of the buffer switching, not of a record store). That is the 33M model's weights, not its other memory (K/V cache, activations),
+and not a verdict on a handset: it still has to fit the heap of the phone. **Shards**, below, spread the layers over several devices.
 
 ### Shards
 
@@ -369,7 +397,7 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest` (278 tests, about three minutes, two of them drive emulators for a minute each: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --changed`** runs
+Tests: `pytest` (300 tests, a few minutes: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --midlet`** runs the 4 that build a Java ME MIDlet (ProGuard, tools from Maven Central) or run it in MicroEmulator on virtual displays, in one process, and the default run leaves them out; **`pytest --changed`** runs
 only what the files you touched need (`--changed origin/main` before a pull request; rules in `tests/changed.py`, so a change to `primitives/go`
 is a few seconds of Go tests, a change to `text/js` the JavaScript ones; shared code runs everything, docs nothing); with
 `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is

@@ -33,3 +33,20 @@ layers:
   - type: recurrent
     ffn:  {kind: swimglu, hidden: 256}
     loops: 2
+
+# Training settings: defaults for train.py (the defaults of train.py, written out); a flag on the command line wins. Starting points, not tuned;
+# the device, the output folder, the data and --init stay flags.
+train:
+  optim: adamw
+  steps: 10000
+  warmup: 200
+  batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-3
+  weight_decay: 0.01
+  clip: 1.0
+  validation_fraction: 0.02
+  eval_every: 250
+  patience: 8
+  log_every: 25
+  seed: 42

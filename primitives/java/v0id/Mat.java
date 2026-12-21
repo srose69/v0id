@@ -15,6 +15,10 @@ public final class Mat {
     public final float[] lut;
     /** The whole matrix as floats, or null. */
     public float[] w;
+    /** A token table read row by row straight from a WeightSource (offload mode): where it is, and room for one row. */
+    private WeightSource src;
+    private int srcOff;
+    private byte[] rowBytes;
 
     private static final float[] E2M1 = {0f, .5f, 1f, 1.5f, 2f, 3f, 4f, 6f, -0f, -.5f, -1f, -1.5f, -2f, -3f, -4f, -6f};
 
@@ -51,6 +55,15 @@ public final class Mat {
             m.w = new float[rows * cols];
             for (int i = 0; i < m.w.length; i++) m.w[i] = half(b[off + 2 * i] & 255 | (b[off + 2 * i + 1] & 255) << 8);
         }
+        return m;
+    }
+
+    /** A table that is never loaded whole: gather() reads the one row it needs from the source (f32 or f16 only). */
+    public static Mat streamed(WeightSource source, int fmt, int absOff, int rows, int cols) {
+        Mat m = new Mat(fmt, null, absOff, 0, null);
+        m.src = source;
+        m.srcOff = absOff;
+        m.rowBytes = new byte[cols * (fmt == F32 ? 4 : 2)];
         return m;
     }
 
@@ -100,7 +113,12 @@ public final class Mat {
     /** Embedding-style lookup: row id of n values into out[oo..]. */
     public void gather(int id, float[] out, int oo, int n) {
         if (fmt == Q4) throw new IllegalArgumentException("embedding tables cannot be NVFP4");
-        if (w != null) {
+        if (src != null) {
+            src.read(srcOff + id * rowBytes.length, rowBytes, 0, rowBytes.length);
+            for (int i = 0; i < n; i++) {
+                out[oo + i] = fmt == F32 ? f32(rowBytes, 4 * i) : half(rowBytes[2 * i] & 255 | (rowBytes[2 * i + 1] & 255) << 8);
+            }
+        } else if (w != null) {
             System.arraycopy(w, id * n, out, oo, n);
         } else if (fmt == F32) {
             for (int i = 0; i < n; i++) out[oo + i] = f32(b, off + (id * n + i) * 4);

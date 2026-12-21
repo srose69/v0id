@@ -137,6 +137,8 @@ class JavaGen(Gen):
         sizes = {offset: len(data) for offset, data in self.L.blob.parts}
         ranges = {}
         for key, entry in self.e.items():
+            if key == 'ple_table':
+                continue                   # read row by row from the source in offload mode (Mat.streamed), never loaded whole
             offsets = [entry['off']] + [entry[k] for k in ('soff', 'loff') if k in entry]
             lo, hi = min(offsets), max(o + sizes[o] for o in offsets)
             name = self.segment_name(key)
@@ -159,6 +161,10 @@ class JavaGen(Gen):
             expand = 'false'
         else:
             expand = 'expand'
+        if self.me and key == 'ple_table':
+            fmt = 'Mat.F16' if e['fmt'] == 'f16' else 'Mat.F32'
+            ram = f'Mat.{"f16" if e["fmt"] == "f16" else "f32"}(lb, {e["off"]}, {e["rows"]}, {e["cols"]}, false)'
+            return f'(offload ? Mat.streamed(src, {fmt}, {e["off"]}, {e["rows"]}, {e["cols"]}) : {ram})'
         buf, shift = ('lb', f' - base[{self.seg(key)}]') if self.me else ('b', '')
         if e['fmt'] == 'q4':
             return f'Mat.q4({buf}, {e["off"]}{shift}, {e["soff"]}{shift}, {e["loff"]}{shift}, {e["rows"]}, {e["cols"]})'
@@ -475,7 +481,7 @@ class JavaGen(Gen):
         w('for (int t = 0; t < T; t++) {\nfor (int s = 0; s < S; s++) {\nSystem.arraycopy(P.orig, t * D, P.x, (t * S + s) * D, D);\n}\n}')
         if self.ple:
             if self.me:
-                w(self.seg_load('ple_table'))
+                w(self.seg_load('ple_proj'))
             w('Gemm.par(par, W.ple_proj, D, NPL * PD, P.orig, 0, D, T, Sh.pproj, 0, NPL * PD, null, 8);')
             w('for (int t = 0; t < T; t++) {\nW.ple_table.gather(job.ids[t], P.lookup, t * NPL * PD, NPL * PD);\n}')
             w('Ple.inputs(NPL, PD, D, T, Sh.pproj, P.lookup, W.ple_norm, EPS, P.ple_in);')
@@ -627,7 +633,7 @@ class ShardGen(JavaGen):
             w('Gemm.rows(W.embproj, EDIM, 0, D, P.emb, 0, EDIM, T, P.orig, 0, D, null, 0, par.buf);')
             w('for (int t = 0; t < T; t++) {\nfor (int s = 0; s < S; s++) {\nSystem.arraycopy(P.orig, t * D, P.x, (t * S + s) * D, D);\n}\n}')
             if self.ple:
-                w(self.seg_load('ple_table'))
+                w(self.seg_load('ple_proj'))
                 w('Gemm.par(par, W.ple_proj, D, NPL * PD, P.orig, 0, D, T, Sh.pproj, 0, NPL * PD, null, 8);')
                 w('for (int t = 0; t < T; t++) {\nW.ple_table.gather(st.ids[t], P.lookup, t * NPL * PD, NPL * PD);\n}')
                 w('Ple.inputs(NPL, PD, D, T, Sh.pproj, P.lookup, W.ple_norm, EPS, P.ple_in);')

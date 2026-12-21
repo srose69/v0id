@@ -12,7 +12,7 @@ from .conftest import CUDA, ROOT
 from .test_runtime import BACKENDS, make_bundle
 
 CONFIGS = sorted(glob.glob(str(ROOT / 'models' / 'configs' / '*.yaml')))
-SMALL = ('v0id-nano', 'v0id-chat-14m', 'v0id-kv-split-3', 'v0id-sparse-attn', 'v0id-loop-deep', 'v0id-q4', 'v0id-long-8k')
+SMALL = ('v0id-nano', 'v0id-chat-14m', 'v0id-kv-split-3', 'v0id-sparse-attn', 'v0id-loop-deep', 'v0id-q4', 'v0id-long-8k', 'v0id-10m')
 
 
 def name(path):

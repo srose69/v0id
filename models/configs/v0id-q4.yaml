@@ -16,3 +16,20 @@ layers:
   - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: moe, hidden: 256, experts: 8, top_k: 2, shared: true}}
   - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048, kv_from: 2}, ffn: {kind: swimglu, hidden: 512}}
   - {type: recurrent, ffn: {kind: swimglu, hidden: 256}, loops: 2}
+
+# Training settings: defaults for train.py (NVFP4 quantization-aware training, the point of this config); a flag on the command line wins. Starting points, not tuned;
+# the device, the output folder, the data and --init stay flags.
+train:
+  optim: adamwqat
+  steps: 10000
+  warmup: 200
+  batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-3
+  weight_decay: 0.01
+  clip: 1.0
+  validation_fraction: 0.02
+  eval_every: 250
+  patience: 8
+  log_every: 25
+  seed: 42

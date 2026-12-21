@@ -17,9 +17,30 @@ from training import data as D  # noqa: E402
 def pytest_addoption(parser):
     parser.addoption('--changed', nargs='?', const='HEAD', default=None, metavar='REF',
                      help='run only the tests the files changed since REF (default HEAD; untracked files included) need, see tests/changed.py')
+    parser.addoption('--midlet', action='store_true',
+                     help='run only the MIDlet tests (they build a Java ME MIDlet with ProGuard, which downloads tools from Maven Central, and run it in MicroEmulator '
+                          'on virtual displays), one process: slow, and they fight over ports and displays on parallel workers, so the default run leaves them out')
+
+
+def pytest_configure(config):
+    if config.getoption('--midlet'):                  # before xdist reads its options
+        config.option.numprocesses = 0
+        config.option.dist = 'no'
+
+
+def _split_midlet_tests(config, items):
+    """The default run drops the MIDlet tests, `--midlet` keeps nothing else."""
+    wanted = config.getoption('--midlet')
+    out = [item for item in items if (item.get_closest_marker('midlet') is not None) != wanted]
+    if out:
+        config.hook.pytest_deselected(items=out)
+        items[:] = [item for item in items if item not in out]
+    if out and not wanted:
+        config.pluginmanager.get_plugin('terminalreporter').write_line(f'{len(out)} MIDlet tests left out of the default run: pytest --midlet (one process, needs xvfb for the emulators)')
 
 
 def pytest_collection_modifyitems(config, items):
+    _split_midlet_tests(config, items)
     ref = config.getoption('--changed')
     if ref is None:
         return

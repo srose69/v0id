@@ -102,6 +102,46 @@ Parameter counts per SwiMGLU: `W` `hidden*dim`, four masks `4*hidden*dim`, outpu
 Masks are `mask_logits >= 0` in the forward pass (straight-through gradient); the runtime stores
 and uses them as exact 0/1.
 
+## `train` (optional)
+
+Training settings that belong to a model live next to it, so a run is reproducible from one file. `train.py` reads them as the
+defaults of its flags; a flag on the command line wins, and `load_config` ignores the section (it is not part of the model, so it is
+not stored in checkpoints or bundles). The device, `--out`, the data, `--init` and `--tokenizer` stay flags.
+
+| key | flag | |
+|---|---|---|
+| `optim` | `--optim` | `adamw`, `muon`, `adamwqat` (NVFP4 quantization-aware training) |
+| `steps`, `warmup` | `--steps`, `--warmup` | optimizer steps; linear warmup, `0 <= warmup < steps` |
+| `batch_size`, `grad_accum` | `--batch-size`, `--grad-accum` | microbatch in blocks, and how many microbatches make one optimizer step |
+| `block_size`, `context_tokens` | `--block-size`, `--context-tokens` | `--pt` window / `--sft` prompt cap, in tokens (defaults: derived from the model) |
+| `lr`, `muon_lr`, `weight_decay`, `clip` | the same | |
+| `qat_scale` | `--qat-scale` | `ue5m3` or `e4m3` (adamwqat) |
+| `validation_fraction`, `eval_every`, `eval_examples`, `patience` | the same | `eval_examples: 0` = the whole validation set |
+| `log_every`, `seed`, `threads` | the same | |
+
+An unknown key is an error. Every shipped config has one; except in `v0id-10m` (measured in short runs) and `v0id-test` (a smoke run), the values
+are starting points that were not tuned.
+
+## `train` (optional)
+
+Training settings next to the architecture, so one file says how a model is meant to be trained. The section is not part of the model: `load_config`
+drops it, it is not stored in checkpoints or bundles, and every other tool ignores it. `train.py` reads it as the **defaults** of its flags, and a flag on the
+command line wins (`--config X.yaml --steps 500`). A key that is not a training flag is an error, so a typo does not silently fall back to a default.
+
+| key | flag | default |
+|---|---|---|
+| `optim` | `--optim` | `adamw` (`muon`, `adamwqat` = NVFP4 QAT) |
+| `steps`, `warmup` | `--steps`, `--warmup` | 10000, 200 |
+| `batch_size`, `grad_accum` | `--batch-size`, `--grad-accum` | 4, 4 (the microbatch and the number of microbatches per optimizer step) |
+| `block_size`, `context_tokens` | `--block-size`, `--context-tokens` | `--pt` window (default: the length the model trains at), `--sft` prompt cap |
+| `lr`, `muon_lr`, `weight_decay`, `clip`, `qat_scale` | the same | 1e-3 (1e-4 with `--init`), 0.02, 0.01, 1.0, per optimizer |
+| `validation_fraction`, `eval_every`, `eval_examples`, `patience` | the same | 0.02, 250, 256 (0 = all), 8 |
+| `log_every`, `seed`, `threads` | the same | 25, 42, 2 |
+
+The device, the output folder, the data, `--init`, `--tokenizer` and `--vocab-size` stay flags: they belong to a machine or a run, not to a model.
+Every shipped config has a section. Only `v0id-10m` and `v0id-pocket` have been run with theirs; the others are starting points (the defaults written out,
+with a smaller microbatch and a lower learning rate for the 100M+ models), not tuned values.
+
 ## Constraints that matter
 
 * all attention layers share one `head_dim`;
@@ -122,6 +162,7 @@ the smaller ones. `vocab_size` is replaced by the tokenizer's size when `train.p
 | config | params | what it is |
 |---|---|---|
 | `v0id-nano` | 1.2M | smallest useful model: plain residual, no PLE, shared K/V, a looped FFN for depth |
+| `v0id-10m` | 10M | every feature in one model, shaped for NVFP4 QAT: mHC, YaRN, PLE, MoE with and without a shared expert, 1-3 attention spans, shared K/V, `keep` in both modes, a looped tail |
 | `v0id-chat-14m` | 14M | conversation: gate residual, PLE, K/V shared in pairs, three attention spans |
 | `v0id-33m` | 33M | the reference model: MoE + shared expert, mHC, YaRN, a recurrent tail |
 | `v0id-q4` | 19M | every matrix width a multiple of 64, made for `--optim adamwqat` |

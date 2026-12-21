@@ -14,3 +14,20 @@ layers:
   - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [128, 2048]}, ffn: {kind: swimglu, hidden: 512}}
   - {type: recurrent, ffn: {kind: moe, hidden: 256, experts: 8, top_k: 2, shared: true}, loops: 12}
   - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 512, kv_from: 0}, ffn: {kind: swimglu, hidden: 512}}
+
+# Training settings: defaults for train.py (the defaults of train.py, written out); a flag on the command line wins. Starting points, not tuned;
+# the device, the output folder, the data and --init stay flags.
+train:
+  optim: adamw
+  steps: 10000
+  warmup: 200
+  batch_size: 4
+  grad_accum: 4
+  lr: 1.0e-3
+  weight_decay: 0.01
+  clip: 1.0
+  validation_fraction: 0.02
+  eval_every: 250
+  patience: 8
+  log_every: 25
+  seed: 42

@@ -44,7 +44,6 @@ public final class V0idMidlet extends MIDlet implements CommandListener, ChatCan
             model = new Model(weights);
             holder[0] = model;
         } catch (Throwable t) {
-            t.printStackTrace();
             canvas = new ChatCanvas(null, null, "v0id");
             canvas.setStatus(t.toString());
             canvas.addCommand(exit);

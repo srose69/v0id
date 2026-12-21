@@ -60,6 +60,7 @@ def test_the_cldc_scan_flags_what_a_phone_does_not_have(tmp_path):
         assert member in problems
 
 
+@pytest.mark.midlet
 def test_java_me_package_builds_a_preverified_cldc_midlet_whose_bytecode_computes_the_model(tmp_path, tok):  # noqa: F811
     tools_or_skip()
     model, built, meta = make_bundle(tmp_path, tok, variant('default'), backend='javame')
@@ -128,6 +129,7 @@ def test_shards_keep_kv_groups_together_and_split_the_weights(tmp_path, tok):  #
     session.close()
 
 
+@pytest.mark.midlet
 def test_shard_export_builds_every_midlet_and_its_desktop_runner_serves_the_model(tmp_path, tok):  # noqa: F811
     import socket
     import time
@@ -174,6 +176,7 @@ def test_shard_export_builds_every_midlet_and_its_desktop_runner_serves_the_mode
     runner.wait(timeout=30)
 
 
+@pytest.mark.midlet
 def test_the_midlet_runs_in_an_emulator_and_answers_in_a_chat_bubble(tmp_path, tok):  # noqa: F811
     """The chat screen, for real: MicroEmulator on a virtual display, driven by clicks and typing; the screenshots show your blue
     bubble and the model's reply, and the emulator log has no exception."""
@@ -198,6 +201,7 @@ def test_the_midlet_runs_in_an_emulator_and_answers_in_a_chat_bubble(tmp_path, t
     assert emulator.count_color(shots['3-reply'], accent) > 150          # your message is on the screen, in its bubble
 
 
+@pytest.mark.midlet
 def test_two_shards_and_a_client_run_in_three_emulators_over_sockets(tmp_path, tok):  # noqa: F811
     """A model split over two MIDlets, a third MIDlet as the chat screen: three emulator processes, the hidden state crossing sockets."""
     from dynamik.export import export_shards
@@ -243,5 +247,7 @@ def test_offloaded_weights_compute_the_same_logits_as_torch(tmp_path, tok, name,
         np.testing.assert_allclose(session.run([token]), expected[i], atol=3e-5)
     if backend == 'javame':
         source = session.package['v0id/Model.java']
+        if name == 'default':
+            assert 'Mat.streamed' in source                  # the PLE table is read row by row, not loaded into the buffer
         assert int(re.search(r'OFFLOAD_BUFFER = (\d+)', source).group(1)) < 0.8 * int(re.search(r'BLOB_BYTES = (\d+)', source).group(1))
     session.close()

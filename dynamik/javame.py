@@ -47,7 +47,7 @@ ALLOWED = {
     'java/lang/System': {'arraycopy', 'currentTimeMillis', 'out'},
     'java/lang/Thread': {'<init>', 'start', 'sleep'},
     'java/lang/Runnable': {'run'},
-    'java/lang/Throwable': {'toString', 'getMessage', 'printStackTrace'},
+    'java/lang/Throwable': {'toString', 'getMessage'},
     'java/io/PrintStream': {'println', 'print'},
     'java/util/Vector': {'<init>', 'addElement', 'elementAt', 'size'},
     'java/io/InputStream': {'read', 'close'},
