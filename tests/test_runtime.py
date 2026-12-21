@@ -267,3 +267,15 @@ echo json_encode($out);
     done = sp.run([php_command(), '-d', 'ffi.enable=1', str(tmp_path / 'out' / 'embed.php')], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     np.testing.assert_allclose(json.loads(done.stdout), expected, atol=1e-6)
+
+
+@pytest.mark.skipif(not _php_available(), reason='needs php-cli')
+@pytest.mark.parametrize('name', ['default', 'keep-attn'])
+def test_php_pure_loops_without_blas_agree_too(tmp_path, tok, name, monkeypatch):
+    monkeypatch.setenv('V0ID_PHP_BLAS', '0')
+    model, session, _ = make_bundle(tmp_path, tok, variant(name), backend='php')
+    ids = torch.randint(7, tok.get_vocab_size(), (1, 37), generator=torch.Generator().manual_seed(4))
+    with torch.no_grad():
+        expected = model(ids)[0].numpy()
+    np.testing.assert_allclose(session.run(ids[0].tolist()), expected[-1], atol=3e-5)
+    assert 'FFI' not in open(session.script).read()           # the pure-PHP kernels use no FFI at all

@@ -9,7 +9,7 @@ Small and precision-critical tensors (norms, routers, mHC, the head's dense laye
 import numpy as np
 
 from models.rope import cos_sin_table
-from .bundle import scale_table
+from .bundle import scale_table, tensor
 
 
 class Blob:
@@ -31,9 +31,9 @@ class Blob:
 
 
 class Layout:
-    def __init__(self, cfg, state, dense=False):
+    def __init__(self, cfg, state, dense=False, fuse=False):
         """dense=True stores every matrix as f32 (for backends that cannot decode f16 / NVFP4)."""
-        self.cfg, self.state, self.blob, self.e, self.dense = cfg, state, Blob(), {}, dense
+        self.cfg, self.state, self.blob, self.e, self.dense, self.fuse = cfg, state, Blob(), {}, dense, fuse
         self._build()
         self.data = self.blob.build()
 
@@ -140,6 +140,11 @@ class Layout:
                 self.mat(f'{f}_x{e}w', f'{prefix}.weight', h, D)
                 self.mat(f'{f}_x{e}d', f'{prefix}.down_proj.weight', D, h)
                 self.bits(f'{f}_x{e}b', prefix, h, D)
+                if self.fuse:   # [W; W*M0; ..; W*M3]: one matrix-vector product yields the full and the four gates
+                    w = tensor(s, f'{prefix}.weight')
+                    masks = np.unpackbits(np.asarray(s[f'{prefix}.bits']), axis=-1, bitorder='little')
+                    fused = np.concatenate([w] + [w * masks[m] for m in range(4)], 0).astype(np.float32)
+                    self.e[f'{f}_x{e}f'] = {'t': 'mat', 'fmt': 'f32', 'rows': 5 * h, 'cols': D, 'off': self.blob.add(fused)}
             fmts = {(self.e[f'{f}_x{e}w']['fmt'], self.e[f'{f}_x{e}d']['fmt']) for e in range(len(names))}
             if len(fmts) != 1:
                 raise ValueError(f'layer {i}: experts of one layer must share their weight formats, got {fmts}')

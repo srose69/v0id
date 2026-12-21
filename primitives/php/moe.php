@@ -43,9 +43,24 @@ function v0_swimglu_hidden(array $W, array $bits, int $K, array $x): array
     return $t;
 }
 
-/** One expert: [W, down, bits]. */
+/** One expert: [W, down, bits], or with BLAS [fused, down, hidden]: fused = [W; W*M0; ..; W*M3], one product gives full and the four gates. */
 function v0_expert(array $ex, int $K, array $x): array
 {
+    if (is_int($ex[2])) {
+        $H = $ex[2];
+        $y = v0_gemv($ex[0], $x);
+        $t = [];
+        for ($j = 0; $j < $H; ++$j) {
+            $full = $y[$j];
+            $g0 = $y[$H + $j];
+            $g1 = $y[2 * $H + $j];
+            $g2 = $y[3 * $H + $j];
+            $g3 = $y[4 * $H + $j];
+            $t[$j] = $g0 * v0_sigmoid($g0) * ($full - $g0) + $g1 * v0_sigmoid($g1) * ($full - $g1)
+                + $g2 * v0_sigmoid($g2) * ($full - $g2) + $g3 * v0_sigmoid($g3) * ($full - $g3);
+        }
+        return v0_gemv($ex[1], $t);
+    }
     return v0_gemv($ex[1], v0_swimglu_hidden($ex[0], $ex[2], $K, $x));
 }
 

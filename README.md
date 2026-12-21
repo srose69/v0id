@@ -137,7 +137,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch |
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 decoded with integer arithmetic |
 | `cuda` | works | warp-per-row kernels on the same formats |
-| `php` | works | the kernels in plain PHP (`primitives/php`), served by a long-lived `php` process; opcache JIT makes the 33M model run at ~40 tokens/s; slow by design, readable by anyone |
+| `php` | works | the kernels in PHP (`primitives/php`) inside a long-lived `php` process; the matrix products go through FFI to a CBLAS library: ~190 tokens/s with the system BLAS, ~300 with OpenBLAS, ~40 with pure-PHP loops (no FFI needed) |
 | `rust` | open | write it: generator + `primitives/rust/` |
 
 The 33M model on an i5-14600KF with 8 threads: ~4600 tokens/s decode (0.16 ms in the library) and

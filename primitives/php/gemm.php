@@ -3,6 +3,9 @@
 
 function v0_gemv(array $W, array $x): array
 {
+    if (isset($W['b'])) {                   // BLAS matrix (blas.php)
+        return v0_blas_gemv($W, $x);
+    }
     $n = count($x);
     $y = [];
     foreach ($W as $row) {
@@ -13,6 +16,15 @@ function v0_gemv(array $W, array $x): array
         $y[] = $s;
     }
     return $y;
+}
+
+/** Rows [start, start + count) of a matrix times x (the per-head window gates). */
+function v0_gemv_rows(array $W, int $start, int $count, array $x): array
+{
+    if (isset($W['b'])) {
+        return v0_blas_gemv_rows($W, $start, $count, $x);
+    }
+    return v0_gemv(array_slice($W, $start, $count), $x);
 }
 
 /** One row of a gather table kept packed in `$table = [blob, offset, width]` (embedding-style lookup). */

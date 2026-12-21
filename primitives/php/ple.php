@@ -27,6 +27,25 @@ function v0_ple_inputs(int $NPL, int $PD, int $D, array $proj, array $lookup, ar
 /** x += RMSNorm(out_proj(gelu(gate(x)) * ple)) on every stream of one state row. */
 function v0_ple_read(int $S, int $D, array $x, array $gate, array $out, array $norm, array $ple, float $eps): array
 {
+    if (isset($gate['b'])) {                       // BLAS: all streams in one matrix product per projection
+        $xs = [];
+        for ($s = 0; $s < $S; ++$s) {
+            $xs[] = array_slice($x, $s * $D, $D);
+        }
+        $g = v0_blas_gemm_rows($gate, $xs);
+        foreach ($g as $s => $gs) {
+            foreach ($gs as $j => $v) {
+                $g[$s][$j] = v0_gelu($v) * $ple[$j];
+            }
+        }
+        foreach (v0_blas_gemm_rows($out, $g) as $s => $os) {
+            $os = v0_rms($os, $norm, $eps);
+            for ($j = 0; $j < $D; ++$j) {
+                $x[$s * $D + $j] += $os[$j];
+            }
+        }
+        return $x;
+    }
     for ($s = 0; $s < $S; ++$s) {
         $xs = array_slice($x, $s * $D, $D);
         $g = v0_gemv($gate, $xs);

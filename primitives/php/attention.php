@@ -19,8 +19,11 @@ function v0_rope(array $v, int $heads, int $hd, array $cos, array $sin, int $pos
 }
 
 /** Softmax attention of one query head over cache slots [start, end); zero when no key is visible. */
-function v0_attend(array $q, array $kc, array $vc, int $start, int $end, int $hd): array
+function v0_attend($q, $kc, $vc, int $start, int $end, int $hd): array
 {
+    if ($kc instanceof FFI\CData) {          // cache in FFI buffers: BLAS path
+        return v0_attend_blas($q, $kc, $vc, $start, $end, $hd);
+    }
     $out = array_fill(0, $hd, 0.0);
     $n = $end - $start;
     if ($n <= 0) {
