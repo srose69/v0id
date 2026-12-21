@@ -132,19 +132,23 @@ tokenizers file.
 `chat.py` reads the bundle's `config.json`; `dynamik/<backend>.py` writes source specialized for it
 and compiles it into `.v0id_kernels/` next to the bundle.
 
-| backend | status | |
-|---|---|---|
-| `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch |
-| `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 decoded with integer arithmetic |
-| `cuda` | works | warp-per-row kernels on the same formats |
-| `php` | works | the kernels in PHP (`primitives/php`) inside a long-lived `php` process; the matrix products go through FFI to a CBLAS library: ~190 tokens/s with the system BLAS, ~300 with OpenBLAS, ~40 with pure-PHP loops (no FFI needed) |
-| `rust` | open | write it: generator + `primitives/rust/` |
+| backend | status | how it computes | decode tok/s | prefill tok/s | hardware |
+|---|---|---|---:|---:|---|
+| `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
+| `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
+| `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
+| `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 300 | 500 | i5-14600KF, 1 thread |
+| `php` + system BLAS | works | the same through the stock netlib `libblas` | 190 | 240 | i5-14600KF, 1 thread |
+| `php`, pure loops | works | no FFI at all, opcache JIT | 40 | 47 | i5-14600KF, 1 thread |
+| `rust` | open | write it: generator + `primitives/rust/` | | | |
 
-The 33M model on an i5-14600KF with 8 threads: ~4600 tokens/s decode (0.16 ms in the library) and
-~30k tokens/s prefill, for `cpp` and `zig` alike; a Tesla P4 gives ~730 tokens/s decode (launch-bound)
-and ~23k tokens/s prefill. An NVFP4 bundle is 74 MiB against 93 MiB in fp32 for the same model.
-Every backend matches the PyTorch model to float32 rounding (fp16 weights ~1e-3; NVFP4 computed on the
-packed codes agrees with the quantization-aware forward to 1e-6).
+Measured with the 33M model (`v0id-33m`), batch 1, greedy, fp32 weights, on an Intel Core i5-14600KF (6
+performance + 8 efficiency cores, 20 threads, up to 5.3 GHz) and a Tesla P4. Decode is tokens generated per second after a
+64-token prompt, prefill is prompt tokens per second for a 256-token prompt (PHP: 32 tokens); `chat.py MODEL.srs --bench` reproduces
+the first two. The PHP rows ran one process; its OpenBLAS was the one shipped with scipy (`V0ID_BLAS=/path/to/libscipy_openblas*.so`; an installed `libopenblas.so.0` is picked up automatically). Real chat is a little slower because sampling runs in numpy (~40 µs per token). An NVFP4
+bundle is 74 MiB against 93 MiB in fp32 for the same model. Every backend matches the PyTorch model to float32
+rounding (fp16 weights ~1e-3; NVFP4 computed on the packed codes agrees with the quantization-aware forward
+to 1e-6).
 
 ## Make it yours
 
