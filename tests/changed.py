@@ -36,7 +36,7 @@ EVERYTHING = lambda nodeid: True  # noqa: E731
 
 # (path pattern, selectors). The first pattern that matches decides; a file may match several of them through `ALSO`.
 RULES = [
-    (r'.*\.md$|^docs/|^LICENSE|^\.gitignore$|^requirements\.txt$', []),                                   # nothing to run
+    (r'.*\.md$|^docs/|^assets/|^LICENSE|^\.gitignore$|^requirements\.txt$', []),                                   # nothing to run
     (r'^primitives/cpp/', [backend('cpp'), file('tests/test_nvfp4.py')]),
     (r'^primitives/zig/|^dynamik/zig\.py$', [backend('zig'), backend('wasm'), file('tests/test_nvfp4.py')]),
     (r'^dynamik/wasm\.py$|^web/', [backend('wasm')]),

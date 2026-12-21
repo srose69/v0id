@@ -60,7 +60,7 @@ class Layout:
                 fmt, data = 'f16', array
             else:
                 fmt, data = 'f32', array.astype(np.float32)
-            self.e[key] = {'t': 'mat', 'fmt': fmt, 'rows': rows, 'cols': cols, 'off': self.blob.add(data)}
+            self.e[key] = {'t': 'mat', 'fmt': fmt, 'rows': rows, 'cols': cols, 'off': self.blob.add(data), 'small': small}
             return
         base = name[:-len('weight')]
         codes = np.asarray(s[base + 'q4'])
@@ -72,7 +72,7 @@ class Layout:
         if small:  # decode to f32
             from .bundle import tensor
             self.e[key] = {'t': 'mat', 'fmt': 'f32', 'rows': rows, 'cols': cols,
-                           'off': self.blob.add(tensor(s, name))}
+                           'off': self.blob.add(tensor(s, name)), 'small': True}
             return
         flat = np.stack([codes & 15, codes >> 4], -1).reshape(rows, cols // 16, 16)
         packed = (flat[..., :8] | (flat[..., 8:] << 4)).astype(np.uint8).reshape(rows, cols // 2)

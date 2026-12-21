@@ -229,6 +229,14 @@ a shard (read, process, forward, relay the answer), `ShardClient` has the signat
 two streams: sockets in the tests and the desktop runner, `Connector.open("socket://...")` in the MIDlets (any GCF URL works).
 `V0idWeights` loads the weights from the JAR or the record store (RMS) into one `byte[]`, or receives them once (op 3) and stores them.
 
+**Offload** (ME flavor and shards): the weight blob is cut into segments (`JavaGen.segments`: the token tables, the per-layer embeddings, one per layer;
+the tiny head and tables are read once at start). The generated `Model` / `Shard` has two constructors, `(byte[])` for all weights in RAM and
+`(WeightSource)`; a source that is not an `ArraySource` is read through one `byte[] lb` of `OFFLOAD_BUFFER` bytes (the largest segment): every
+`Mat` is built with offsets relative to its segment, `load(k)` before a layer refills `lb` from `SEG_START[k]` unless that segment is already
+there, and small f32 matrices (gates, routers, the head's dense layer) are copied to `float[]` so they do not depend on the buffer. RAM mode is the
+same code with `base[] = 0` and `load` doing nothing. `V0idWeights` (the MIDlets) provides the source: the JAR resource in RAM, or
+`RmsSource` over the record store, filled from the JAR in 16000-byte chunks or by provisioning.
+
 `tokenizer.bin` (`dynamik/tokbin.py`) is the tokenizer in a form a phone reads without a JSON parser: the byte of every token, the
 ids of the merges and the Unicode ranges of `\p{L}` and `\p{N}`, so the pre-tokenizer is exact on every code point. Both
 flavors are compared with PyTorch on every layer layout, in fp32, fp16 and NVFP4; the text layer against the Python reference on the

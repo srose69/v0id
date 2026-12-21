@@ -6,6 +6,7 @@ import javax.microedition.lcdui.TextBox;
 import javax.microedition.lcdui.TextField;
 import javax.microedition.midlet.MIDlet;
 import v0id.Model;
+import v0id.WeightSource;
 import v0text.Tokenizer;
 
 /**
@@ -37,7 +38,8 @@ public final class V0idMidlet extends MIDlet implements CommandListener, ChatCan
         final Model[] holder = new Model[1];
         try {
             tokenizer = new Tokenizer(V0idWeights.resource(this, "/tokenizer.bin"));
-            byte[] weights = V0idWeights.load(this, "/weights.bin", "v0id-weights", Model.BLOB_BYTES);
+            boolean offload = "true".equals(getAppProperty("Weights-Offload")) || V0idWeights.tooBig(Model.BLOB_BYTES);
+            WeightSource weights = V0idWeights.open(this, "/weights.bin", "v0id-weights", Model.BLOB_BYTES, offload);
             if (weights == null) throw new RuntimeException("no weights in the JAR or the record store");
             model = new Model(weights);
             holder[0] = model;

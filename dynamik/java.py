@@ -32,8 +32,17 @@ import java.io.*;
 import java.nio.*;
 import java.nio.file.*;
 import v0id.Model;
+import v0id.WeightSource;
 
 public final class Serve {
+    /** A source that is not an array: the model reads it a layer at a time into its one buffer (offload mode). */
+    static final class ChunkSource implements WeightSource {
+        final byte[] data;
+        ChunkSource(byte[] data) { this.data = data; }
+        public void read(int offset, byte[] dst, int dstOff, int len) { System.arraycopy(data, offset, dst, dstOff, len); }
+        public int length() { return data.length; }
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] weights = Files.readAllBytes(Paths.get(args[0]));
         int threads = Integer.parseInt(args[1]);
@@ -103,20 +112,93 @@ class JavaGen(Gen):
     def early_return(self):
         return 'if (!job.want) {\nreturn;\n}'
 
+    def emit_layer(self, i, layer, last_owner):
+        if self.me:
+            self.w(self.seg_load(f'l{i}'))        # offload mode: this layer's weights into the buffer
+        super().emit_layer(i, layer, last_owner)
+
+    # ---------------------------------------------------------------- segments (what offload mode loads at a time)
+    @staticmethod
+    def segment_name(key):
+        import re
+        if key in ('embed', 'embproj'):
+            return 'emb'
+        if key.startswith('ple_'):
+            return 'ple'
+        m = re.match(r'l(\d+)_', key)
+        if m:
+            return 'l' + m.group(1)
+        return 'tab' if key in ('cos', 'sin') else 'head'
+
+    def segments(self):
+        """[(name, start, length)] in blob order: the byte ranges that hold the groups of tensors of this model or shard."""
+        if getattr(self, '_segments', None):
+            return self._segments
+        sizes = {offset: len(data) for offset, data in self.L.blob.parts}
+        ranges = {}
+        for key, entry in self.e.items():
+            offsets = [entry['off']] + [entry[k] for k in ('soff', 'loff') if k in entry]
+            lo, hi = min(offsets), max(o + sizes[o] for o in offsets)
+            name = self.segment_name(key)
+            a, b = ranges.get(name, (lo, hi))
+            ranges[name] = (min(a, lo), max(b, hi))
+        self._segments = sorted(((n, a, b - a) for n, (a, b) in ranges.items()), key=lambda s: s[1])
+        return self._segments
+
+    def seg(self, key_or_name):
+        name = key_or_name if key_or_name in [s[0] for s in self.segments()] else self.segment_name(key_or_name)
+        return [s[0] for s in self.segments()].index(name)
+
     def mat(self, key):
         e = self.e[key]
         if key.endswith('_gw'):
             expand = 'true'            # read directly as floats by the window-gate code
+        elif self.me and e.get('small'):
+            expand = 'offload'         # small f32 matrices (gates, routers, head) stay in RAM when the rest is offloaded
         elif self.me or key in ('embed', 'ple_table'):
             expand = 'false'
         else:
             expand = 'expand'
+        buf, shift = ('lb', f' - base[{self.seg(key)}]') if self.me else ('b', '')
         if e['fmt'] == 'q4':
-            return f'Mat.q4(b, {e["off"]}, {e["soff"]}, {e["loff"]}, {e["rows"]}, {e["cols"]})'
-        return f'Mat.{"f16" if e["fmt"] == "f16" else "f32"}(b, {e["off"]}, {e["rows"]}, {e["cols"]}, {expand})'
+            return f'Mat.q4({buf}, {e["off"]}{shift}, {e["soff"]}{shift}, {e["loff"]}{shift}, {e["rows"]}, {e["cols"]})'
+        return f'Mat.{"f16" if e["fmt"] == "f16" else "f32"}({buf}, {e["off"]}{shift}, {e["rows"]}, {e["cols"]}, {expand})'
 
     def vec(self, key):
-        return f'Mat.vec(b, {self.e[key]["off"]}, {self.e[key]["n"]})'
+        buf, shift = ('lb', f' - base[{self.seg(key)}]') if self.me else ('b', '')
+        return f'Mat.vec({buf}, {self.e[key]["off"]}{shift}, {self.e[key]["n"]})'
+
+    def seg_load(self, key_or_name):
+        """The statement that makes a segment current (a no-op when all the weights are in RAM)."""
+        return f'load({self.seg(key_or_name)});'
+
+    def seg_fields(self):
+        """The members of a ME model / shard that read weights from a WeightSource when they are offloaded."""
+        segs = self.segments()
+        self.w(f'private static final int[] SEG_START = {{{", ".join(str(s[1]) for s in segs)}}};')
+        self.w(f'private static final int[] SEG_LEN = {{{", ".join(str(s[2]) for s in segs)}}};')
+        self.w(f'/** The buffer offload mode needs: the largest group of weights that is in use at one time. */')
+        self.w(f'public static final int OFFLOAD_BUFFER = {max(s[2] for s in segs)};')
+        self.w('private final WeightSource src;\nprivate byte[] lb;\nprivate int loaded = -1;')
+        self.w('')
+        self.w('private void load(int k) {\nif (src == null || loaded == k) return;\nsrc.read(SEG_START[k], lb, 0, SEG_LEN[k]);\nloaded = k;\n}')
+
+    def seg_constructors(self, cls, check):
+        """The constructors: from a byte[] (all in RAM), or from a WeightSource (one buffer, layers read as they are used)."""
+        w = self.w
+        w(f'/** Loads from the bytes of the weights (kept, not copied). */\npublic {cls}(byte[] weights) {{\nthis(weights, null);\n}}')
+        w('')
+        w(f'/** Loads from a source: a byte[] source is used in place, any other is read a layer at a time into one buffer. */')
+        w(f'public {cls}(WeightSource source) {{')
+        w('this(source instanceof ArraySource ? ((ArraySource) source).data() : null, source instanceof ArraySource ? null : source);')
+        w('}')
+        w('')
+        w(f'private {cls}(byte[] ram, WeightSource source) {{')
+        w(f'if (ram != null && ram.length < BLOB_BYTES || source != null && source.length() < BLOB_BYTES) throw new IllegalArgumentException("{check}");')
+        w('src = source;\nlb = ram != null ? ram : new byte[OFFLOAD_BUFFER];')
+        w('final boolean offload = source != null;')
+        w('int[] base = new int[SEG_START.length];\nif (offload) System.arraycopy(SEG_START, 0, base, 0, base.length);')
+        w('Weights w = W;')
 
     # ---------------------------------------------------------------- weights
     def weights(self):
@@ -125,6 +207,8 @@ class JavaGen(Gen):
         for key, val in e.items():
             if key.endswith(('_a', '_b')) and key[:-2] in self.tags and val['t'] == 'vec':
                 continue
+            if self.me and not self.is_expert(key):
+                init.append(self.seg_load(key))
             if key.endswith('_w') and key[:-2] in self.tags:
                 tag = key[:-2]
                 if self.mhc:
@@ -144,15 +228,18 @@ class JavaGen(Gen):
             elif val['t'] == 'mat':
                 decl.append(f'Mat {key};')
                 init.append(f'w.{key} = {self.mat(key)};')
+
         for i in self.layer_range():
             f, n_exp, shared, ne, topk = self.ffn_info(i)
             kb = self.D // 8 * 4
             decl.append(f'Experts l{i}_ex;')
-            init.append(f'w.l{i}_ex = new Experts({ne}, b);')
+            if self.me:
+                init.append(self.seg_load(f'l{i}'))
+            init.append(f'w.l{i}_ex = new Experts({ne}, {"lb" if self.me else "b"});')
             for x in range(ne):
                 init.append(f'w.l{i}_ex.w[{x}] = {self.mat(f"l{i}_x{x}w")};')
                 init.append(f'w.l{i}_ex.down[{x}] = {self.mat(f"l{i}_x{x}d")};')
-                init.append(f'w.l{i}_ex.bits[{x}] = {e[f"l{i}_x{x}b"]["off"]};')
+                init.append(f'w.l{i}_ex.bits[{x}] = {e[f"l{i}_x{x}b"]["off"]}' + (f' - base[{self.seg(f"l{i}")}];' if self.me else ';'))
         return decl, init
 
     # ---------------------------------------------------------------- token schedules, loops
@@ -300,18 +387,21 @@ class JavaGen(Gen):
             w('private final Pool pool;')
         w('')
         if self.me:
-            w('/** Loads a model from the bytes of its weights.bin (kept, not copied). */')
-            w('public Model(byte[] weights) {')
+            self.seg_fields()
+            w('')
+            self.seg_constructors('Model', 'weights are shorter than the model needs')
         else:
             w('/** Loads a model from the bytes of its weights.bin; threads share the work, expand keeps float copies of f32 / f16 matrices. */')
             w('public Model(byte[] weights, int threads, boolean expand) {')
-        w('if (weights.length < BLOB_BYTES) throw new IllegalArgumentException("weights are shorter than the model needs");')
-        w('byte[] b = weights;')
-        w('Weights w = W;')
+            w('if (weights.length < BLOB_BYTES) throw new IllegalArgumentException("weights are shorter than the model needs");')
+            w('byte[] b = weights;')
+            w('Weights w = W;')
         for s in init:
             w(s)
         if c.max_window:
-            w(f'cos = Mat.vec(b, {e["cos"]["off"]}, {e["cos"]["n"]});\nsin = Mat.vec(b, {e["sin"]["off"]}, {e["sin"]["n"]});')
+            if self.me:
+                w(self.seg_load('cos'))
+            w(f'cos = {self.vec("cos")};\nsin = {self.vec("sin")};')
         else:
             w('cos = new float[1];\nsin = new float[1];')
         n_owner = max(len(self.owners), 1)
@@ -378,10 +468,14 @@ class JavaGen(Gen):
         w('private void forwardThread(Job job, int tid) {')
         w('final Priv P = priv[tid];\nfinal Par par = P.par;\nfinal Shared Sh = this.Sh;\nfinal Weights W = this.W;')
         w('final int T = job.T;\nint Tc = T;\nint p0 = job.pos0;\nint prow0 = 0;\nint pstep = 1;')
+        if self.me:
+            w(self.seg_load('embed'))
         w('for (int t = 0; t < T; t++) {\nW.embed.gather(job.ids[t], P.emb, t * EDIM, EDIM);\n}')
         w('Gemm.rows(W.embproj, EDIM, 0, D, P.emb, 0, EDIM, T, P.orig, 0, D, null, 0, par.buf);')
         w('for (int t = 0; t < T; t++) {\nfor (int s = 0; s < S; s++) {\nSystem.arraycopy(P.orig, t * D, P.x, (t * S + s) * D, D);\n}\n}')
         if self.ple:
+            if self.me:
+                w(self.seg_load('ple_table'))
             w('Gemm.par(par, W.ple_proj, D, NPL * PD, P.orig, 0, D, T, Sh.pproj, 0, NPL * PD, null, 8);')
             w('for (int t = 0; t < T; t++) {\nW.ple_table.gather(job.ids[t], P.lookup, t * NPL * PD, NPL * PD);\n}')
             w('Ple.inputs(NPL, PD, D, T, Sh.pproj, P.lookup, W.ple_norm, EPS, P.ple_in);')
@@ -395,6 +489,8 @@ class JavaGen(Gen):
         w('// ---- head')
         hc = 'W.hc_w, W.hc_a, W.hc_b' if self.mhc else 'null, null, null'
         w(f'Head.vector(S, D, EDIM, {"true" if self.mhc else "false"}, {hc}, W.final_norm, W.dense, W.dense_b, W.ln_w, W.ln_b, EPS, P.x, P.nx, P.hh, P.hn, P.y, par);')
+        if self.me:
+            w(self.seg_load('embed'))
         w('Gemm.par(par, W.embed, EDIM, V, P.y, 0, EDIM, 1, job.logits, 0, V, W.dec_b, 32);')
         w('}')
         w('}')
@@ -486,14 +582,14 @@ class ShardGen(JavaGen):
         w('private final Weights W = new Weights();\nprivate final Shared Sh = new Shared();\nprivate final Priv P = new Priv();')
         w('private final float[][] kc, vc;\nprivate final float[] cos, sin;')
         w('')
-        w('/** Loads the shard from the bytes of its weights.bin (kept, not copied). */')
-        w('public Shard(byte[] weights) {')
-        w('if (weights.length < BLOB_BYTES) throw new IllegalArgumentException("weights are shorter than the shard needs");')
-        w('byte[] b = weights;\nWeights w = W;')
+        self.seg_fields()
+        w('')
+        self.seg_constructors('Shard', 'weights are shorter than the shard needs')
         for s in init:
             w(s)
         if c.max_window and 'cos' in e:
-            w(f'cos = Mat.vec(b, {e["cos"]["off"]}, {e["cos"]["n"]});\nsin = Mat.vec(b, {e["sin"]["off"]}, {e["sin"]["n"]});')
+            w(self.seg_load('cos'))
+            w(f'cos = {self.vec("cos")};\nsin = {self.vec("sin")};')
         else:
             w('cos = new float[1];\nsin = new float[1];')
         n_owner = max(len(self.local_owners), 1)
@@ -526,10 +622,12 @@ class ShardGen(JavaGen):
         w('final int T = st.T;\nint Tc, p0, prow0, pstep;\nst.nlogits = 0;\nst.finished = false;')
         if self.first:
             w('Tc = T;\np0 = st.pos0;\nprow0 = 0;\npstep = 1;')
+            w(self.seg_load('embed'))
             w('for (int t = 0; t < T; t++) {\nW.embed.gather(st.ids[t], P.emb, t * EDIM, EDIM);\n}')
             w('Gemm.rows(W.embproj, EDIM, 0, D, P.emb, 0, EDIM, T, P.orig, 0, D, null, 0, par.buf);')
             w('for (int t = 0; t < T; t++) {\nfor (int s = 0; s < S; s++) {\nSystem.arraycopy(P.orig, t * D, P.x, (t * S + s) * D, D);\n}\n}')
             if self.ple:
+                w(self.seg_load('ple_table'))
                 w('Gemm.par(par, W.ple_proj, D, NPL * PD, P.orig, 0, D, T, Sh.pproj, 0, NPL * PD, null, 8);')
                 w('for (int t = 0; t < T; t++) {\nW.ple_table.gather(st.ids[t], P.lookup, t * NPL * PD, NPL * PD);\n}')
                 w('Ple.inputs(NPL, PD, D, T, Sh.pproj, P.lookup, W.ple_norm, EPS, P.ple_in);')
@@ -549,6 +647,7 @@ class ShardGen(JavaGen):
             w('// ---- head')
             hc = 'W.hc_w, W.hc_a, W.hc_b' if self.mhc else 'null, null, null'
             w(f'Head.vector(S, D, EDIM, {"true" if self.mhc else "false"}, {hc}, W.final_norm, W.dense, W.dense_b, W.ln_w, W.ln_b, EPS, P.x, P.nx, P.hh, P.hn, P.y, par);')
+            w(self.seg_load('embed'))
             w('Gemm.par(par, W.embed, EDIM, V, P.y, 0, EDIM, 1, st.logits, 0, V, W.dec_b, 32);')
             w('st.nlogits = V;')
         else:
@@ -622,15 +721,15 @@ def package_files(cfg, layout, me, vector=False):
     return files
 
 
-def build(cfg, state, bundle_path, threads=None, rebuild=False, me=False, expand=True, vector=None, **_):
+def build(cfg, state, bundle_path, threads=None, rebuild=False, me=False, expand=True, vector=None, offload=False, **_):
     """vector: use the Vector API for the dot product (None = when the JDK has it; Java SE only)."""
     layout = Layout(cfg, state)
     javac = javac_command()
     vector = (vector_available() if vector is None else vector) and not me
     files = package_files(cfg, layout, me, vector)
-    serve = SERVE % {'new_model': 'new Model(weights)' if me else 'new Model(weights, threads, ' + ('true' if expand else 'false') + ')'}
+    serve = SERVE % {'new_model': ('new Model(new ChunkSource(weights))' if offload else 'new Model(weights)') if me else 'new Model(weights, threads, ' + ('true' if expand else 'false') + ')'}
     version = subprocess.run([java_command(), '-version'], capture_output=True, text=True).stderr.splitlines()[0]
-    key = digest(*(files[name] for name in sorted(files)), serve, version, 'me' if me else 'se', 'vector' if vector else '')
+    key = digest(*(files[name] for name in sorted(files)), serve, version, 'me' if me else 'se', 'vector' if vector else '', 'offload' if offload else '')
     folder = os.path.join(kernel_dir(bundle_path), f'java{"me" if me else ""}_{key}')
     classes = os.path.join(folder, 'classes')
     with build_lock(folder):
@@ -665,8 +764,17 @@ import java.nio.file.*;
 import v0id.*;
 
 public final class ShardMain {
+    /** Not an array: with -Dv0id.offload=true the shard reads its weights a layer at a time into one buffer. */
+    static final class ChunkSource implements WeightSource {
+        final byte[] data;
+        ChunkSource(byte[] data) { this.data = data; }
+        public void read(int offset, byte[] dst, int dstOff, int len) { System.arraycopy(data, offset, dst, dstOff, len); }
+        public int length() { return data.length; }
+    }
+
     public static void main(String[] a) throws Exception {
-        Shard shard = new Shard(Files.readAllBytes(Paths.get(a[0])));
+        byte[] weights = Files.readAllBytes(Paths.get(a[0]));
+        Shard shard = Boolean.getBoolean("v0id.offload") ? new Shard(new ChunkSource(weights)) : new Shard(weights);
         ServerSocket server = new ServerSocket(Integer.parseInt(a[1]));
         System.out.println("listening " + server.getLocalPort());
         System.out.flush();
@@ -752,7 +860,7 @@ class ShardedSession(Session):
             pass
 
 
-def build_sharded(cfg, state, bundle_path, shards=2, rebuild=False, **_):
+def build_sharded(cfg, state, bundle_path, shards=2, rebuild=False, offload=False, **_):
     """Splits the model into at most `shards` shards and starts one JVM per shard, chained over loopback TCP."""
     import socket
     import time
@@ -795,7 +903,7 @@ def build_sharded(cfg, state, bundle_path, shards=2, rebuild=False, **_):
         s.close()
     for k, (first, last, lo, hi, layout, source) in reversed(list(enumerate(parts))):
         classes = os.path.join(folder_root, f'javashard_{keys[k]}', 'classes')
-        argv = [java, '-cp', classes, 'ShardMain', blobs[k], str(free[k])] + ([] if last else [str(free[k + 1])])
+        argv = [java, *(['-Dv0id.offload=true'] if offload else []), '-cp', classes, 'ShardMain', blobs[k], str(free[k])] + ([] if last else [str(free[k + 1])])
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
         if not p.stdout.readline().startswith('listening'):
             raise RuntimeError(f'shard {k} did not start')

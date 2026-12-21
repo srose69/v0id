@@ -11,6 +11,7 @@ import javax.microedition.lcdui.Form;
 import javax.microedition.lcdui.StringItem;
 import javax.microedition.midlet.MIDlet;
 import v0id.Shard;
+import v0id.WeightSource;
 import v0id.ShardServer;
 
 /**
@@ -62,23 +63,27 @@ public final class V0idShardMidlet extends MIDlet implements CommandListener, Ru
             String next = getAppProperty("Shard-Next");
             if (port == null) port = "5001";
             say("v0id shard");
-            byte[] weights = V0idWeights.load(this, "/weights.bin", "v0id-shard", Shard.BLOB_BYTES);
+            boolean offload = "true".equals(getAppProperty("Weights-Offload")) || V0idWeights.tooBig(Shard.BLOB_BYTES);
+            WeightSource weights = V0idWeights.open(this, "/weights.bin", "v0id-shard", Shard.BLOB_BYTES, offload);
             notifier = (StreamConnectionNotifier) Connector.open("socket://:".concat(port));
             if (weights == null) {
                 say("waiting for weights on port ".concat(port));
                 StreamConnection c = notifier.acceptAndOpen();
                 DataInputStream in = new DataInputStream(c.openInputStream());
                 if (in.readInt() == V0idWeights.OP_WEIGHTS) {
-                    weights = V0idWeights.receive(in);
-                    V0idWeights.toRms("v0id-shard", weights);
+                    byte[] received = V0idWeights.receive(in);
+                    V0idWeights.toRms("v0id-shard", received);
+                    received = null;
+                    weights = V0idWeights.open(this, "/weights.bin", "v0id-shard", Shard.BLOB_BYTES, offload);
                     say("weights received and stored");
                 }
                 in.close();
                 c.close();
             }
-            if (weights == null || weights.length < Shard.BLOB_BYTES) throw new RuntimeException("no weights");
+            if (weights == null) throw new RuntimeException("no weights");
             Shard shard = new Shard(weights);
             weights = null;
+            say(offload ? "weights stay in the record store" : "weights are in RAM");
             DataInputStream nextIn = null;
             DataOutputStream nextOut = null;
             if (next != null && next.length() > 0) {

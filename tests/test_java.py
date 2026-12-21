@@ -196,3 +196,52 @@ def test_the_midlet_runs_in_an_emulator_and_answers_in_a_chat_bubble(tmp_path, t
     accent = (0x2F, 0x6F, 0xED)                                          # the colour of your bubbles
     assert emulator.count_color(shots['1-ready'], accent) == 0           # nothing said yet
     assert emulator.count_color(shots['3-reply'], accent) > 150          # your message is on the screen, in its bubble
+
+
+def test_two_shards_and_a_client_run_in_three_emulators_over_sockets(tmp_path, tok):  # noqa: F811
+    """A model split over two MIDlets, a third MIDlet as the chat screen: three emulator processes, the hidden state crossing sockets."""
+    from dynamik.export import export_shards
+    from . import emulator
+    if not emulator.available():
+        pytest.skip('needs xvfb, xdotool and ImageMagick (sudo apt install xvfb xdotool imagemagick)')
+    pytest.importorskip('PIL')
+    tools_or_skip()
+    try:
+        emulator.classpath()
+    except (urllib.error.URLError, OSError):
+        pytest.skip('MicroEmulator cannot be downloaded (offline?)')
+    _, _, meta = make_bundle(tmp_path, tok, variant('default'), backend='cpp')
+    meta2, config, state, tokenizer_json = load_bundle(tmp_path / 'm.srs')
+    out = tmp_path / 'sharded'
+    export_shards(config_from_dict(config), state, meta2, tokenizer_json, out, 2)
+    for folder in ('shard0', 'shard1', 'client'):
+        javame.build(str(out / folder))
+    run = emulator.run_trio(out, tmp_path / 'trio')
+    client_log = open(run['log'][93]).read()
+    assert 'tok/s' in client_log, client_log[-1500:]                        # the reply came back through both shards
+    assert 'Exception' not in open(run['log'][91]).read() + open(run['log'][92]).read() + client_log
+    assert emulator.count_color(run['done_93'], (0x2F, 0x6F, 0xED)) > 150     # your bubble on the client's screen
+
+
+@pytest.mark.parametrize('name', ['default', 'gate-no-ple', 'plain-recurrent-first', 'three-timescales', 'keep-attn', 'keep-mixed'])
+@pytest.mark.parametrize('backend', ['javame', 'javashards'])
+def test_offloaded_weights_compute_the_same_logits_as_torch(tmp_path, tok, name, backend):  # noqa: F811
+    """Weights read from a source a layer at a time into one buffer (what a phone does when the model does not fit its heap)."""
+    import re
+    import dynamik
+    model, _, _ = make_bundle(tmp_path, tok, variant(name), backend='cpp')
+    meta, config, state, _ = load_bundle(tmp_path / 'm.srs')
+    cfg = config_from_dict(config)
+    session = dynamik.create(backend, cfg, state, str(tmp_path / 'm.srs'), offload=True)
+    sequence = torch.randint(7, tok.get_vocab_size(), (1, 25), generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        expected = model(sequence)[0].numpy()
+    ids = sequence[0].tolist()
+    np.testing.assert_allclose(session.run(ids), expected[-1], atol=3e-5)
+    session.reset()
+    for i, token in enumerate(ids[:10]):
+        np.testing.assert_allclose(session.run([token]), expected[i], atol=3e-5)
+    if backend == 'javame':
+        source = session.package['v0id/Model.java']
+        assert int(re.search(r'OFFLOAD_BUFFER = (\d+)', source).group(1)) < 0.8 * int(re.search(r'BLOB_BYTES = (\d+)', source).group(1))
+    session.close()

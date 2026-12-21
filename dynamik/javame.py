@@ -57,6 +57,7 @@ ALLOWED = {
     'java/io/ByteArrayOutputStream': {'<init>', 'write', 'toByteArray'},
     'java/io/IOException': {'<init>'},
     'java/lang/Class': {'getResourceAsStream'},
+    'java/lang/Runtime': {'getRuntime', 'freeMemory', 'totalMemory', 'gc'},
 }
 SAFE_CLASSES = {'java/lang/RuntimeException', 'java/lang/IllegalArgumentException', 'java/lang/Exception', 'java/lang/Error',
                 'java/lang/InterruptedException', 'java/lang/Integer', 'java/lang/Long', 'java/lang/Boolean', 'java/lang/Character', 'java/lang/Byte', 'java/lang/Short'}

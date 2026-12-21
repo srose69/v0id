@@ -120,8 +120,10 @@ public final class ChatCanvas extends Canvas implements Runnable {
                         repaint();
                     }
                 });
+            tokens = r.ids.length;
             long ms = System.currentTimeMillis() - start;
             speed10 = ms > 0 ? (int) (r.ids.length * 10000L / ms) : 0;
+            System.out.println(new StringBuffer().append("tok/s ").append(speed10 / 10).append('.').append(speed10 % 10).append(" tokens ").append(r.ids.length).append(" ms ").append(ms).toString());
             status = r.reason;
         } catch (Stopped e) {
             status = "Stopped";

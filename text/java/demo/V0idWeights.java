@@ -2,6 +2,8 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import javax.microedition.rms.RecordStore;
+import v0id.ArraySource;
+import v0id.WeightSource;
 import javax.microedition.rms.RecordStoreException;
 
 /**
@@ -91,6 +93,110 @@ final class V0idWeights {
         byte[] data = new byte[size];
         in.readFully(data);
         return data;
+    }
+
+    /**
+     * The weights as a source for a model: a byte[] in RAM, or - when the heap is short (or Weights-Offload says so) - the record store, read a
+     * layer at a time into one buffer. In offload mode a blob that is only in the JAR is first copied into the record store, a chunk at a time.
+     */
+    static WeightSource open(Object owner, String jarName, String store, int size, boolean offload) throws IOException, RecordStoreException {
+        if (!offload) {
+            byte[] data = load(owner, jarName, store, size);
+            return data == null ? null : new ArraySource(data);
+        }
+        if (!hasRms(store, size)) {
+            InputStream in = owner.getClass().getResourceAsStream(jarName);
+            if (in == null) return null;
+            copyToRms(store, in, size);
+        }
+        return new RmsSource(store, size);
+    }
+
+    /** Whether the heap cannot hold a blob of this size next to everything else. */
+    static boolean tooBig(int size) {
+        Runtime rt = Runtime.getRuntime();
+        rt.gc();
+        return rt.freeMemory() < (long) size + (long) size / 4 + 150000L;
+    }
+
+    static boolean hasRms(String store, int size) {
+        RecordStore rs = null;
+        try {
+            rs = RecordStore.openRecordStore(store, false);
+            if (rs.getNumRecords() < 2) return false;
+            byte[] head = rs.getRecord(1);
+            return ((head[0] & 255) << 24 | (head[1] & 255) << 16 | (head[2] & 255) << 8 | (head[3] & 255)) == size;
+        } catch (RecordStoreException e) {
+            return false;
+        } finally {
+            try {
+                if (rs != null) rs.closeRecordStore();
+            } catch (RecordStoreException e) {
+                // nothing to do
+            }
+        }
+    }
+
+    /** Streams size bytes from `in` into the record store (header record, then chunks), never holding more than one chunk. */
+    static void copyToRms(String store, InputStream in, int size) throws IOException, RecordStoreException {
+        try {
+            RecordStore.deleteRecordStore(store);
+        } catch (RecordStoreException e) {
+            // there was none
+        }
+        RecordStore rs = RecordStore.openRecordStore(store, true);
+        try {
+            byte[] head = {(byte) (size >> 24), (byte) (size >> 16), (byte) (size >> 8), (byte) size};
+            rs.addRecord(head, 0, 4);
+            byte[] chunk = new byte[CHUNK];
+            for (int left = size; left > 0;) {
+                int want = Math.min(CHUNK, left), got = 0;
+                while (got < want) {
+                    int n = in.read(chunk, got, want - got);
+                    if (n < 0) throw new IOException("the JAR resource is shorter than the weights");
+                    got += n;
+                }
+                rs.addRecord(chunk, 0, want);
+                left -= want;
+            }
+        } finally {
+            in.close();
+            rs.closeRecordStore();
+        }
+    }
+
+    /** Reads byte ranges of the blob from the record store: record 1 is the size, records 2.. the chunks of 16000 bytes. */
+    static final class RmsSource implements WeightSource {
+        private final RecordStore rs;
+        private final int size;
+        private final byte[] chunk = new byte[CHUNK];
+        private int cached = -1;
+
+        RmsSource(String store, int size) throws RecordStoreException {
+            this.rs = RecordStore.openRecordStore(store, false);
+            this.size = size;
+        }
+
+        public int length() { return size; }
+
+        public void read(int offset, byte[] dst, int dstOff, int len) {
+            try {
+                while (len > 0) {
+                    int id = 2 + offset / CHUNK, inside = offset % CHUNK;
+                    if (cached != id) {
+                        rs.getRecord(id, chunk, 0);
+                        cached = id;
+                    }
+                    int n = Math.min(len, CHUNK - inside);
+                    System.arraycopy(chunk, inside, dst, dstOff, n);
+                    offset += n;
+                    dstOff += n;
+                    len -= n;
+                }
+            } catch (RecordStoreException e) {
+                throw new RuntimeException("record store read failed");
+            }
+        }
     }
 
     /** The blob from the JAR, else from RMS, else null. */

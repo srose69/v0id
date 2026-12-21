@@ -229,6 +229,8 @@ to be small: the shipped `v0id-pocket` (0.24M parameters) is about 0.5 MB in fp1
 weights stay in one `byte[]` and every matrix is decoded a row at a time. The kernels, the tokenizer and the sampler are the same
 files as the desktop Java ones, written in the CLDC subset.
 
+![the chat screen of the MIDlet](assets/phone-chat.png)
+
 The chat screen is drawn on a `Canvas` (a header with the state, your messages as blue bubbles on the right, the model's as white
 ones on the left with word wrap, the reply growing token by token, a typing indicator, scrolling with the keys or a drag, a footer
 with tokens/s), text goes in through a `TextBox`, soft keys are ordinary MIDP commands.
@@ -239,7 +241,15 @@ layer matches the reference, the build gate rejects what CLDC lacks, and the MID
 class literal in a version-47 class file is a `VerifyError` on a phone; the build now rejects it. What is not: a real handset, so the
 speed there is unmeasured (expect seconds per token on an old one).
 
-### A model bigger than one phone's heap: shards
+### A model bigger than one phone's heap
+
+Two ways, and they combine. **Offload**: the weights stay in the record store (RMS, or are copied there from the JAR in chunks on the first start) and a
+single buffer, the size of the largest group of weights in use at a time (one layer, the token table), is refilled from it as the layers run; the
+MIDlet switches to this by itself when the free heap is smaller than the blob (or with the JAD attribute `Weights-Offload: true`). The price is the
+reads: in MicroEmulator, whose RMS is a fast file, the pocket model runs ~1580 tok/s from RAM and ~1400 tok/s offloaded; on a phone the record store
+is far slower, so measure it there. **Shards**, below, spread the layers over several devices.
+
+### Shards
 
 A heap belongs to one VM, so the MIDlets of a suite share it and splitting a model inside one phone gains nothing. Split it over
 **several VMs** instead, each holding the weights of a few layers in its own RAM, the hidden state travelling between them as bytes:
@@ -255,10 +265,15 @@ or anything else the Generic Connection Framework opens); the client points at t
 `kv_from` group, the first shard holds the token tables, the last one the head. Weights come from the JAR, from the record store
 (RMS, loaded whole into RAM at start), or are sent once to a waiting shard (`--provision`, `python provision.py HOST PORT FILE`) and
 kept in RMS, so the JAR can stay small. Verified: the model split over separate JVM processes chained over TCP matches PyTorch on every
-layer layout, and the exported desktop runner serves it; the shard and client MIDlets build. Not verified: shards in emulators or
-on real phones talking to each other, Bluetooth links, and speed (a token crosses every link twice).
+layer layout (also with offloaded weights), the exported desktop runner serves it, and **two shard MIDlets and the client run in three MicroEmulator
+instances talking over sockets** (`tests/test_java.py`): about 11 tok/s for the pocket model, a token crossing every link twice. Not verified: real
+phones, Bluetooth links.
+
+![two shards and a client in three emulators](assets/phone-shards.png)
 
 ## In a web page
+
+![the v0id-chat element in a page](assets/web-chat.png)
 
 ```bash
 python chat.py model.srs --backend wasm --export site/model     # v0id.wasm, weights.bin, tokenizer.json, the JavaScript, a demo page
@@ -305,7 +320,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
 | `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
 | `java` | works | Java SE 8+: no native code, a thread pool, f32/f16 matrices optionally expanded; the Vector API for the dot product when the JDK has it; exports as sources + a chat program | **1040** (1 thread: 216); with Vector API **1540** (1 thread: 323) | 4300 (Vector API: 7900) | i5-14600KF, 8 threads, JDK 17 |
-| `javame` | works (not run on a phone) | the same kernels in the CLDC 1.1 subset, one thread, weights read in place from the JAR; builds a preverified MIDlet | desktop JVM only: ~135 (33M model) | | see the section on feature phones |
+| `javame` | works (in an emulator, not on a phone) | the same kernels in the CLDC 1.1 subset, one thread, weights in RAM or offloaded to the record store; builds a preverified MIDlet | pocket model in MicroEmulator: ~1580 (RAM), ~1400 (offloaded), 11 over two shard emulators and sockets; 33M model on a desktop JVM: ~135 | | desktop JVM (not a phone), see the section on feature phones |
 | `wasm` | works | the Zig kernels as WebAssembly SIMD128, loaded by `<v0id-chat>`; Web Workers on shared memory when the page is cross-origin isolated, one thread otherwise | **3760** (1 thread: 1420; fp16: 560, NVFP4: 520, 1 thread) | 17 700 (1 thread: 5700) | Node 24 (V8), i5-14600KF, 8 workers |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
@@ -354,7 +369,7 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest` (265 tests, about a minute and a half: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --changed`** runs
+Tests: `pytest` (278 tests, about three minutes, two of them drive emulators for a minute each: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --changed`** runs
 only what the files you touched need (`--changed origin/main` before a pull request; rules in `tests/changed.py`, so a change to `primitives/go`
 is a few seconds of Go tests, a change to `text/js` the JavaScript ones; shared code runs everything, docs nothing); with
 `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is
