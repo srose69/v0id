@@ -35,7 +35,9 @@ def parse_args():
     mode.add_argument('--pt', nargs='+', metavar='PATH', help='text sources for pretraining')
     mode.add_argument('--sft', nargs='+', metavar='PATH', help='dialogue sources for SFT')
     p.add_argument('--tgx', action='store_true', help='sources are Telegram Desktop JSON exports')
-    p.add_argument('--tgx-target', help='--sft --tgx: from_id of the sender the model imitates')
+    p.add_argument('--tgx-target', nargs='+', metavar='FROM_ID',
+                   help='--sft --tgx: from_id of every sender the model imitates (see: python -m training.tgx EXPORT.json)')
+    p.add_argument('--tgx-top', type=int, metavar='N', help='--sft --tgx: also take the N most trainable people of each export')
     p.add_argument('--tgx-context', type=int, default=6, help='reply-chain messages kept as context')
     p.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='model YAML')
     p.add_argument('--init', type=Path, help='start from the weights of a checkpoint (its config and tokenizer win)')
@@ -172,7 +174,7 @@ def main():
                              for t in (train_texts, val_texts))
         test, reply_cap = None, None
     else:
-        rows = D.sft_dialogues(args.sft, args.tgx, args.tgx_target, args.tgx_context)
+        rows = D.sft_dialogues(args.sft, args.tgx, args.tgx_target, args.tgx_context, args.tgx_top)
         train_rows, val_rows, test_rows = D.split_dialogues(rows)
         tokenizer = tokenizer or D.train_tokenizer(D.message_texts(train_rows), args.vocab_size or config.vocab_size)
         train, validation, test = (D.encode_dialogues(r, tokenizer, context_cap)

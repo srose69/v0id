@@ -4,6 +4,7 @@ Plain sources: ``.txt``/``.md`` (documents separated by blank lines), ``.jsonl``
 {"messages": [{"role", "content"}, ...]} ending with an assistant message for SFT), or a
 directory of those. With ``tgx=True`` the sources are Telegram Desktop JSON exports instead.
 """
+import collections
 import json
 import math
 import re
@@ -117,9 +118,10 @@ def pair_key(messages):
                  for m in messages)
 
 
-def extract_tg_dialogues(raw, target_id, context_messages=6):
-    """Threads ending with a reply by ``target_id`` (the assistant); other senders are users.
-    Context is the explicit reply-to ancestor chain, never adjacent unrelated messages."""
+def tg_dialogue_rows(raw, target_id, context_messages=6):
+    """[(time key, messages)]: threads ending with a reply by `target_id` (the assistant); every other sender,
+    including other targets, is a user. Context is the explicit reply-to ancestor chain, never adjacent
+    unrelated messages."""
     ordered = sorted(raw, key=lambda m: (int(m.get('date_unixtime', 0)), int(m['id'])))
     by_id = {m['id']: (i, m) for i, m in enumerate(ordered)}
     if len(by_id) != len(ordered):
@@ -148,18 +150,41 @@ def extract_tg_dialogues(raw, target_id, context_messages=6):
         key = pair_key(messages)
         if key not in seen:
             seen.add(key)
-            rows.append(messages)
+            rows.append(((int(reply.get('date_unixtime', 0)), int(reply['id'])), messages))
     return rows
 
 
-def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6):
+def extract_tg_dialogues(raw, target_id, context_messages=6):
+    return [messages for _, messages in tg_dialogue_rows(raw, target_id, context_messages)]
+
+
+def rank_tg_senders(raw, context_messages=6, top=None, min_replies=20):
+    """Senders (people, not channels) with at least `min_replies` text replies, most trainable dialogues first."""
+    replies = collections.Counter(m.get('from_id') for m in raw
+                                  if tg_is_text(m) and 'reply_to_message_id' in m and m['from_id'].startswith('user'))
+    candidates = [s for s, n in replies.most_common(60) if n >= min_replies]
+    ranked = sorted(((len(tg_dialogue_rows(raw, s, context_messages)), s) for s in candidates), reverse=True)
+    return [s for count, s in ranked if count][:top]
+
+
+def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None):
+    """SFT dialogues. With `tgx`, `target_id` is one from_id or a list of them (one example per reply of each, from
+    that person's side), or `top=N` takes the N most trainable people of every export; all in time order."""
     files = source_files(paths)
     rows = []
     if tgx:
-        if not target_id:
-            raise ValueError('--tgx with --sft needs --tgx-target FROM_ID: the sender the model should imitate')
+        targets = list(dict.fromkeys([target_id] if isinstance(target_id, str) else list(target_id or [])))
+        if not targets and not top:
+            raise ValueError('--tgx with --sft needs --tgx-target FROM_ID [FROM_ID ...] (or --tgx-top N): the senders the '
+                             'model should imitate; list them with: python -m training.tgx EXPORT.json')
+        keyed = []
         for path in files:
-            rows.extend(extract_tg_dialogues(load_tg_messages(path), target_id, context_messages))
+            raw = load_tg_messages(path)
+            chosen = targets + [s for s in (rank_tg_senders(raw, context_messages, top) if top else []) if s not in targets]
+            for sender in chosen:
+                keyed.extend(tg_dialogue_rows(raw, sender, context_messages))
+        keyed.sort(key=lambda row: row[0])
+        rows = [messages for _, messages in keyed]
     else:
         for path in files:
             for line in path.read_text(encoding='utf-8').splitlines():

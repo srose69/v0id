@@ -64,8 +64,12 @@ flattened state. `gate` is `x + σ(Wx + b) ⊙ branch` (bias starts at −2), `p
 | `--tgx` | Telegram Desktop JSON export(s) for either mode |
 
 With `--tgx`, `--pt` uses every text message (chronological, duplicates dropped); `--sft` needs
-`--tgx-target FROM_ID` (the sender to imitate) and trains on each of their replies together with the chain
-of messages it replies to (`--tgx-context`, default 6).
+`--tgx-target FROM_ID [FROM_ID ...]` (the senders to imitate) and/or `--tgx-top N` (the N people with the most
+trainable dialogues in each export, channels excluded) and trains on each of their replies together with the
+chain of messages it replies to (`--tgx-context`, default 6). Each chosen person is the assistant in their own
+examples and a user in everyone else's; the dialogues of all of them and of all given exports are merged in time
+order before the chronological split. `python -m training.tgx EXPORT.json` lists the senders of an export
+(`from_id`, name, message and reply counts, the dialogues each would yield) and prints the commands.
 
 *Splits*: PT keeps the last 2% of documents for validation; SFT is 85/7.5/7.5 in source order. The
 tokenizer (byte-level BPE, `--vocab-size`, special tokens `<pad> <unk> <bos> <sep> <eos> <user> <assistant>`

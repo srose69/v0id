@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from training import data as D
+from training.tgx import senders as D_tgx_senders
 
 
 def message(ident, sender, text, parent=None, **extra):
@@ -87,3 +88,55 @@ def test_tokenizer_contract(tokenizer):
     assert tokenizer.encode('<eos>', add_special_tokens=False).ids != [D.EOS]   # text cannot inject control tokens
     with pytest.raises(ValueError):
         D.train_tokenizer(['x'], 100)
+
+
+def test_the_sender_listing_shows_from_ids_and_trainable_dialogues(tmp_path):
+    import subprocess
+    import sys
+    from tests.conftest import ROOT
+    export = tmp_path / 'result.json'
+    messages = []
+    for i in range(1, 41, 2):
+        messages.append(message(i, 'user1', f'question {i}', **{'from': 'Anna'}))
+        messages.append(message(i + 1, 'user2', f'answer {i}', parent=i, **{'from': 'Boris'}))
+    messages.append(message(99, 'user1', 'a lonely message', **{'from': 'Anna'}))
+    export.write_text(json.dumps({'messages': messages}))
+    rows = D_tgx_senders([export])
+    assert [r['from_id'] for r in rows] == ['user2', 'user1']                 # most trainable first
+    assert rows[0] == {'from_id': 'user2', 'name': 'Boris', 'messages': 20, 'texts': 20, 'replies': 20, 'dialogues': 20}
+    assert rows[1]['dialogues'] == 0 and rows[1]['name'] == 'Anna' and rows[1]['messages'] == 21
+    done = subprocess.run([sys.executable, '-m', 'training.tgx', str(export)], capture_output=True, text=True, cwd=ROOT)
+    assert done.returncode == 0 and '--tgx-target user2' in done.stdout and 'Boris' in done.stdout
+
+
+def two_person_chat():
+    """Anna and Boris answer a third person (Cleo) in turns; ids and times grow together."""
+    rows, i = [], 1
+    for round_ in range(20):
+        for sender, name in (('user1', 'Anna'), ('user2', 'Boris')):
+            rows.append(message(i, 'user3', f'question {i}', **{'from': 'Cleo'}))
+            rows.append(message(i + 1, sender, f'{name} answers {i}', parent=i, **{'from': name}))
+            i += 2
+    return rows
+
+
+def test_several_targets_are_merged_in_time_order_and_each_speaks_as_the_assistant(tmp_path):
+    export = tmp_path / 'result.json'
+    export.write_text(json.dumps({'messages': two_person_chat()}))
+    one = D.sft_dialogues([export], tgx=True, target_id='user1')
+    both = D.sft_dialogues([export], tgx=True, target_id=['user1', 'user2'])
+    assert len(one) == 20 and len(both) == 40
+    replies = [row[-1]['content'] for row in both]
+    assert replies[:4] == ['Anna answers 1', 'Boris answers 3', 'Anna answers 5', 'Boris answers 7']   # chronological, interleaved
+    assert all(row[-1]['role'] == 'assistant' and row[0]['role'] == 'user' for row in both)
+    assert D.sft_dialogues([export], tgx=True, target_id=['user1', 'user1']) == one                       # a repeated id adds nothing
+
+
+def test_tgx_top_picks_the_most_trainable_people_but_not_channels(tmp_path):
+    export = tmp_path / 'result.json'
+    chat = two_person_chat() + [message(500 + 2 * k, 'channel9', f'post {k}', parent=1, **{'from': 'News'}) for k in range(30)]
+    export.write_text(json.dumps({'messages': chat}))
+    assert len(D.sft_dialogues([export], tgx=True, top=2)) == 40
+    assert len(D.sft_dialogues([export], tgx=True, top=1)) == 20
+    with pytest.raises(ValueError, match='tgx-target'):
+        D.sft_dialogues([export], tgx=True)

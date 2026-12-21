@@ -9,6 +9,35 @@ and depth. Around it sits the full path from text to a binary you can ship: trai
 4-bit (NVFP4) quantization-aware training, a single-file model format, and runtimes whose
 kernels are produced from the config, not written for a fixed shape.
 
+## Train it on your own chats
+
+Point it at a Telegram export and get a model that answers the way the people in that chat answer. All of it
+runs on your machine; nothing is uploaded anywhere.
+
+```bash
+# Telegram Desktop: Export chat history, format "Machine-readable JSON" -> result.json
+python -m training.tgx result.json                  # who is in there: from_id, messages, replies, trainable dialogues
+
+python train.py --sft result.json --tgx --tgx-target user123                  # answer like one person
+python train.py --sft result.json --tgx --tgx-target user123 user456 user789  # ...like several of them: a fatter sample
+python train.py --sft a.json b.json --tgx --tgx-top 5                         # the 5 most trainable people of every export
+
+python pack.py runs/<run>/best.pt -o chat.srs && python chat.py chat.srs
+```
+
+- **Examples are real replies.** Every training example is one reply by a chosen person plus the chain of
+  messages it explicitly replies to (`--tgx-context`, default 6), never neighbouring chatter. Forwards, self-replies
+  and exact duplicates are skipped; only the reply is trained on.
+- **More ids, more data.** Each chosen person contributes their replies from their own side of the conversation
+  (everyone else, other chosen people included, is the user), all merged in time order; several exports can be
+  given at once. The newest messages become validation and test, so the model is judged on what it has not seen.
+  One person gives one voice; several give the voice they share.
+- **Pretrain on the whole chat first.** `python train.py --pt result.json --tgx` learns the language of the chat from
+  every text message, then `--sft ... --init runs/pt/best.pt` teaches it to answer. The tokenizer is trained on your
+  text only (or pass `--tokenizer`).
+- The same flags work with any other data: `.txt` / `.jsonl` corpora and `{"messages": [...]}` dialogues, see
+  [docs/guide.md](docs/guide.md#2-training).
+
 ## Why
 
 - **Compose, don't fork.** A different task needs a different net: change the YAML, not the code.
@@ -18,7 +47,8 @@ kernels are produced from the config, not written for a fixed shape.
   [LoomFormer-Paraplex](https://github.com/srose69/Loomformer-Paraplex)), MoE with a shared expert, recurrent layers that reuse weights for depth without
   parameters, mHC residual streams, per-layer embeddings, YaRN for context extension, a configurable
   context length. Two very different models are below; both are the same code.
-- **Train it where you are.** `--pt` on text, `--sft` on dialogues, Telegram exports with `--tgx`;
+- **Train it on your own chats.** `--pt` on text, `--sft` on dialogues, and Telegram exports straight from the
+  app with `--tgx` (one person or many);
   AdamW, Muon, or `adamwqat`, which trains weights directly as NVFP4 with no master copy.
 - **Ship one file.** `pack.py` writes an `.srs`: config, weights (fp32 / fp16 / NVFP4, SwiMGLU masks as
   1 bit per weight) and tokenizer. The runtime needs no torch.
@@ -102,7 +132,7 @@ pip install -r requirements.txt
 
 python train.py --pt corpus/ --config models/configs/v0id-33m.yaml --out runs/pt
 python train.py --sft dialogues.jsonl --init runs/pt/best.pt --out runs/sft
-python train.py --sft result.json --tgx --tgx-target user123 --init runs/pt/best.pt   # Telegram export
+python train.py --sft result.json --tgx --tgx-target user123 user456 --init runs/pt/best.pt   # Telegram export, two people
 # 4-bit weights, trained as 4-bit: add  --optim adamwqat   (mlops-optimizers, CUDA)
 
 python pack.py runs/sft/best.pt -o model.srs        # --dtype fp16 | nvfp4 | auto
