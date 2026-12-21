@@ -1,9 +1,9 @@
 """Dynamic kernels: generators that turn a model config into specialized source for a backend
-(``cpp``, ``zig``, ``cuda``, ``go``, ``java``, ``javame``, ``wasm``, ``php``, ``rust``), compile it once and load it. Hand-written primitives live in
+(``cpp``, ``zig``, ``cuda``, ``go``, ``java``, ``javame``, ``javashards``, ``wasm``, ``php``, ``rust``), compile it once and load it. Hand-written primitives live in
 ``primitives/<backend>/``; the generated code only composes them with the config's constants."""
 import os
 
-BACKENDS = ('cpp', 'zig', 'cuda', 'go', 'java', 'javame', 'wasm', 'php', 'rust')
+BACKENDS = ('cpp', 'zig', 'cuda', 'go', 'java', 'javame', 'javashards', 'wasm', 'php', 'rust')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -21,6 +21,9 @@ def create(backend, cfg, state, bundle_path, **options):
     if backend == 'java':
         from . import java
         return java.build(cfg, state, bundle_path, **options)
+    if backend == 'javashards':
+        from . import java
+        return java.build_sharded(cfg, state, bundle_path, **options)
     if backend == 'javame':
         from . import java
         return java.build_me(cfg, state, bundle_path, **options)

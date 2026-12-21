@@ -1,47 +1,30 @@
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.util.Vector;
 import javax.microedition.lcdui.Command;
 import javax.microedition.lcdui.CommandListener;
 import javax.microedition.lcdui.Display;
 import javax.microedition.lcdui.Displayable;
-import javax.microedition.lcdui.Form;
-import javax.microedition.lcdui.StringItem;
+import javax.microedition.lcdui.TextBox;
 import javax.microedition.lcdui.TextField;
 import javax.microedition.midlet.MIDlet;
 import v0id.Model;
-import v0text.Generate;
-import v0text.Rng;
 import v0text.Tokenizer;
 
 /**
- * A chat with a v0id model on a feature phone (Java ME, CLDC 1.1 + MIDP 2.0): the weights and the tokenizer are read from the
- * JAR, the model runs on one thread, the reply appears token by token. Everything here is the CLDC subset: no collections
- * but Vector, no string concatenation (it would pull in StringBuilder), no generics.
+ * A chat with a v0id model that lives entirely on this phone: the weights come from the JAR (or, if the JAR was kept small, from the
+ * record store) into one byte[] in RAM, the tokenizer from the JAR. The screen is ChatCanvas.
  */
-public final class V0idMidlet extends MIDlet implements CommandListener, Runnable {
-    private final Form form = new Form("v0id");
-    private final TextField input = new TextField("You", "", 200, TextField.ANY);
-    private final StringItem log = new StringItem("", "");
-    private final Command send = new Command("Send", Command.OK, 1);
+public final class V0idMidlet extends MIDlet implements CommandListener, ChatCanvas.Listener, Runnable {
+    private final Command write = new Command("Write", Command.OK, 1);
     private final Command stop = new Command("Stop", Command.STOP, 2);
     private final Command exit = new Command("Exit", Command.EXIT, 3);
-    private final Vector history = new Vector(); // alternating user / assistant texts, the last is the user's
+    private final Command send = new Command("Send", Command.OK, 1);
+    private final Command cancel = new Command("Cancel", Command.CANCEL, 2);
+    private ChatCanvas canvas;
+    private TextBox box;
     private Model model;
     private Tokenizer tokenizer;
-    private volatile boolean stopped, busy;
-    private final StringBuffer shown = new StringBuffer();
-
-    /** Thrown out of the model to end a generation the user stopped. */
-    private static final class Stopped extends RuntimeException {}
 
     public void startApp() {
-        if (model != null) return;
-        form.append(log);
-        form.addCommand(exit);
-        form.setCommandListener(this);
-        Display.getDisplay(this).setCurrent(form);
-        log.setText("Loading the model...");
+        if (canvas != null) return;
         new Thread(this).start();
     }
 
@@ -49,93 +32,63 @@ public final class V0idMidlet extends MIDlet implements CommandListener, Runnabl
 
     public void destroyApp(boolean unconditional) {}
 
-    private static byte[] read(String name, int size) throws java.io.IOException {
-        InputStream in = V0idMidlet.class.getResourceAsStream(name);
-        try {
-            if (size > 0) {
-                byte[] data = new byte[size];
-                int got = 0;
-                while (got < size) {
-                    int n = in.read(data, got, size - got);
-                    if (n < 0) break;
-                    got += n;
-                }
-                return data;
-            }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] chunk = new byte[2048];
-            for (int n; (n = in.read(chunk, 0, chunk.length)) > 0;) out.write(chunk, 0, n);
-            return out.toByteArray();
-        } finally {
-            in.close();
-        }
-    }
-
-    /** Loads the model (first call), then answers the last message. */
     public void run() {
+        Display display = Display.getDisplay(this);
+        final Model[] holder = new Model[1];
         try {
-            if (model == null) {
-                tokenizer = new Tokenizer(read("/tokenizer.bin", 0));
-                model = new Model(read("/weights.bin", Model.BLOB_BYTES));
-                form.insert(0, input);
-                form.addCommand(send);
-                log.setText("Ready. Type a message and press Send.");
-                return;
-            }
-            answer();
+            tokenizer = new Tokenizer(V0idWeights.resource(this, "/tokenizer.bin"));
+            byte[] weights = V0idWeights.load(this, "/weights.bin", "v0id-weights", Model.BLOB_BYTES);
+            if (weights == null) throw new RuntimeException("no weights in the JAR or the record store");
+            model = new Model(weights);
+            holder[0] = model;
         } catch (Throwable t) {
-            log.setText(t.toString());
-        } finally {
-            busy = false;
+            t.printStackTrace();
+            canvas = new ChatCanvas(null, null, "v0id");
+            canvas.setStatus(t.toString());
+            canvas.addCommand(exit);
+            canvas.setCommandListener(this);
+            display.setCurrent(canvas);
+            return;
         }
+        canvas = new ChatCanvas(new ChatEngine() {
+            public void forward(int[] ids, int pos0, boolean want, float[] logits) { holder[0].forward(ids, pos0, want, logits); }
+
+            public int vocab() { return Model.VOCAB; }
+
+            public int contextLen() { return Model.CONTEXT_LEN; }
+
+            public int chunk() { return Model.MAX_TOKENS_PER_CALL; }
+        }, tokenizer, "v0id");
+        canvas.addCommand(write);
+        canvas.addCommand(stop);
+        canvas.addCommand(exit);
+        canvas.setCommandListener(this);
+        canvas.setListener(this);
+        display.setCurrent(canvas);
     }
 
-    private void answer() {
-        int n = history.size();
-        boolean[] assistant = new boolean[n];
-        String[] texts = new String[n];
-        for (int i = 0; i < n; i++) {
-            assistant[i] = ((n - 1 - i) & 1) == 1;
-            texts[i] = (String) history.elementAt(i);
-        }
-        int[] prompt = tokenizer.chatPrompt(assistant, texts, Math.min(192, Model.CONTEXT_LEN / 2));
-        shown.setLength(0);
-        stopped = false;
-        final Model m = model;
-        try {
-            Generate.run(tokenizer, new Generate.Forward() {
-            public void forward(int[] ids, int pos0, boolean want, float[] logits) {
-                if (stopped) throw new Stopped();
-                m.forward(ids, pos0, want, logits);
-            }
-            }, Model.VOCAB, Model.CONTEXT_LEN, 16, prompt, 120, 0.8f, 0.9f, 40, new Rng(System.currentTimeMillis()), new Generate.Sink() {
-                public void text(String s) {
-                    shown.append(s);
-                    log.setText(shown.toString());
-                }
-            });
-        } catch (Stopped e) {
-            // the user pressed Stop: keep what was generated so far
-        }
-        history.addElement(shown.toString().length() > 0 ? shown.toString() : " ");
-        form.removeCommand(stop);
-        form.addCommand(send);
+    public void write() {
+        if (canvas.busy()) return;
+        box = new TextBox("Message", "", 240, TextField.ANY);
+        box.addCommand(send);
+        box.addCommand(cancel);
+        box.setCommandListener(this);
+        Display.getDisplay(this).setCurrent(box);
     }
 
     public void commandAction(Command c, Displayable d) {
         if (c == exit) {
-            destroyApp(true);
             notifyDestroyed();
+        } else if (c == write) {
+            write();
         } else if (c == stop) {
-            stopped = true;
-        } else if (c == send && !busy && model != null && input.getString().trim().length() > 0) {
-            busy = true;
-            history.addElement(input.getString());
-            input.setString("");
-            form.removeCommand(send);
-            form.addCommand(stop);
-            log.setText("...");
-            new Thread(this).start();
+            canvas.stop();
+        } else if (c == send) {
+            String text = box.getString();
+            Display.getDisplay(this).setCurrent(canvas);
+            canvas.send(text);
+        } else if (c == cancel) {
+            Display.getDisplay(this).setCurrent(canvas);
         }
     }
 }

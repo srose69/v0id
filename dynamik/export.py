@@ -48,6 +48,8 @@ def export_runtime(session, cfg, meta, tokenizer_json, directory, backend):
         return export_go(session, cfg, meta, tokenizer_json, directory)
     if backend == 'wasm':
         return export_web(session, cfg, meta, tokenizer_json, directory)
+    if backend == 'javashards':
+        raise ValueError('export the shards with chat.py --backend javashards --shards N --export DIR')
     if backend in ('java', 'javame'):
         return export_java(session, cfg, meta, tokenizer_json, directory, backend == 'javame')
     os.makedirs(directory, exist_ok=True)
@@ -221,7 +223,8 @@ def export_java(session, cfg, meta, tokenizer_json, directory, me):
             'max_tokens_per_call': 128, 'weights_bytes': int(blob.nbytes), 'tokenizer_bytes': len(tokenizer)}
     if me:
         os.makedirs(os.path.join(out, 'res'), exist_ok=True)
-        shutil.copy(os.path.join(ROOT, 'text', 'java', 'demo', 'V0idMidlet.java'), os.path.join(out, 'src', 'V0idMidlet.java'))
+        for name in ('V0idMidlet', 'ChatCanvas', 'ChatEngine', 'V0idWeights'):
+            shutil.copy(os.path.join(ROOT, 'text', 'java', 'demo', name + '.java'), os.path.join(out, 'src', name + '.java'))
         shutil.copy(os.path.join(ROOT, 'dynamik', 'javame.py'), os.path.join(out, 'build.py'))
         blob.tofile(os.path.join(out, 'res', 'weights.bin'))
         with open(os.path.join(out, 'res', 'tokenizer.bin'), 'wb') as stream:
@@ -247,3 +250,108 @@ fi
     with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
         json.dump(info, stream, indent=1)
     return out
+
+
+PERMISSIONS = 'javax.microedition.io.Connector.socket'
+
+
+def export_shards(cfg, state, meta, tokenizer_json, directory, n, provision=False):
+    """A model split by layers into up to n packages, each a Java ME MIDlet holding only its own weights in RAM: shardK/ (one per
+    device), client/ (the chat screen and the tokenizer) and desktop/ (the same shards as plain Java processes, to run them on a PC
+    or to try everything on one machine). provision=True keeps the weights out of the JARs (old phones limit them to 64-500 KB):
+    they go to provision/shardK.bin and `python provision.py HOST PORT FILE` sends them to a waiting shard, which keeps them in
+    its record store."""
+    from . import ROOT
+    from .java import SHARD_MAIN, build_shards, kernel_files
+    from .tokbin import tokenizer_bin
+    out = str(directory)
+    parts = build_shards(cfg, state, n)
+    demo = os.path.join(ROOT, 'text', 'java', 'demo')
+    kernels = kernel_files(True)
+
+    def write(folder, files):
+        for name, text in files.items():
+            path = os.path.join(folder, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+
+    def copy_demo(folder, names):
+        for name in names:
+            shutil.copy(os.path.join(demo, name + '.java'), os.path.join(folder, 'src', name + '.java'))
+
+    def package(folder, name, midlet, jad):
+        with open(os.path.join(folder, 'package.json'), 'w', encoding='utf-8') as stream:
+            json.dump({'name': name, 'midlet': midlet, 'jad': {**jad, 'MIDlet-Permissions': PERMISSIONS + ('' if midlet == 'V0idClientMidlet' else ',javax.microedition.io.Connector.serversocket')}}, stream, indent=1)
+        shutil.copy(os.path.join(ROOT, 'dynamik', 'javame.py'), os.path.join(folder, 'build.py'))
+
+    ranges = []
+    for k, (first, last, lo, hi, layout, source) in enumerate(parts):
+        folder = os.path.join(out, f'shard{k}')
+        write(os.path.join(folder, 'src'), {**kernels, 'v0id/Shard.java': source})
+        copy_demo(folder, ('V0idShardMidlet', 'V0idWeights'))
+        if provision:
+            os.makedirs(os.path.join(out, 'provision'), exist_ok=True)
+            layout.data.tofile(os.path.join(out, 'provision', f'shard{k}.bin'))
+        else:
+            os.makedirs(os.path.join(folder, 'res'), exist_ok=True)
+            layout.data.tofile(os.path.join(folder, 'res', 'weights.bin'))
+        package(folder, f'V0idShard{k}', 'V0idShardMidlet', {'Shard-Listen': 5001 + k, 'Shard-Next': '' if last else f'socket://NEXT_HOST:{5002 + k}'})
+        ranges.append({'shard': k, 'layers': [lo, hi], 'weights_bytes': int(layout.data.nbytes), 'first': first, 'last': last})
+    client = os.path.join(out, 'client')
+    info = (f'package v0id;\n\n/** The size of the model the client talks to. */\npublic final class ModelInfo {{\n    private ModelInfo() {{}}\n\n'
+            f'    public static final int VOCAB = {cfg.vocab_size}, CONTEXT_LEN = {cfg.context_len}, CHUNK = 128;\n'
+            f'    public static final String NAME = "{meta.get("name", "v0id")}";\n}}\n')
+    write(os.path.join(client, 'src'), {**kernels, 'v0id/ModelInfo.java': info})
+    os.makedirs(os.path.join(client, 'src', 'v0text'), exist_ok=True)
+    text_dir = os.path.join(ROOT, 'text', 'java', 'v0text')
+    for name in sorted(os.listdir(text_dir)):
+        if name.endswith('.java'):
+            shutil.copy(os.path.join(text_dir, name), os.path.join(client, 'src', 'v0text', name))
+    copy_demo(client, ('V0idClientMidlet', 'ChatCanvas', 'ChatEngine', 'V0idWeights'))
+    os.makedirs(os.path.join(client, 'res'), exist_ok=True)
+    with open(os.path.join(client, 'res', 'tokenizer.bin'), 'wb') as stream:
+        stream.write(tokenizer_bin(tokenizer_json))
+    package(client, 'V0idClient', 'V0idClientMidlet', {'Shard-First': 'socket://FIRST_HOST:5001'})
+    desktop = os.path.join(out, 'desktop')
+    for k, (first, last, lo, hi, layout, source) in enumerate(parts):
+        write(os.path.join(desktop, f'shard{k}', 'v0id'), {'Shard.java': source})
+        layout.data.tofile(os.path.join(desktop, f'shard{k}', 'weights.bin'))
+    write(desktop, {'v0id/' + n.split('/')[1]: t for n, t in kernels.items()})
+    write(desktop, {'ShardMain.java': SHARD_MAIN})
+    lines = ['#!/bin/sh', '# Runs the shards as processes on this machine, chained over loopback TCP (shard0 listens on 5001, shard1 on 5002, ...; BASE_PORT=6000 moves them).',
+             '# A phone with the client MIDlet (Shard-First = socket://THIS_MACHINE:5001) or `python -m` anything speaking v0id.Wire can chat with them.',
+             'cd "$(dirname "$0")"', 'P0=${BASE_PORT:-5001}']
+    for k in range(len(parts)):
+        lines.append(f'mkdir -p classes{k} && javac -nowarn -d classes{k} v0id/*.java shard{k}/v0id/Shard.java ShardMain.java || exit 1')
+    for k in reversed(range(len(parts))):
+        nxt = '' if k == len(parts) - 1 else f' $((P0 + {k + 1}))'
+        lines.append(f'java -cp classes{k} ShardMain shard{k}/weights.bin $((P0 + {k})){nxt} &')
+    lines.append('wait')
+    with open(os.path.join(desktop, 'run-local.sh'), 'w', encoding='utf-8') as stream:
+        stream.write('\n'.join(lines) + '\n')
+    os.chmod(os.path.join(desktop, 'run-local.sh'), 0o755)
+    with open(os.path.join(out, 'provision.py'), 'w', encoding='utf-8') as stream:
+        stream.write(PROVISION)
+    with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
+        json.dump({**meta, 'backend': 'javashards', 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len, 'shards': ranges,
+                   'provision': provision}, stream, indent=1)
+    return out
+
+
+PROVISION = '''"""Sends a weights file to a shard that is waiting for it (a v0id shard MIDlet started without weights):
+
+    python provision.py HOST PORT provision/shard0.bin
+
+The shard keeps the weights in its record store, so this is needed once.
+"""
+import socket
+import struct
+import sys
+
+host, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+data = open(path, 'rb').read()
+with socket.create_connection((host, port), timeout=60) as s:
+    s.sendall(struct.pack('>ii', 3, len(data)) + data)
+print(f'sent {len(data)} bytes to {host}:{port}')
+'''

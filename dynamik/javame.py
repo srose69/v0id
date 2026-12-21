@@ -9,6 +9,7 @@ the weights and the tokenizer -> the JAD. The tools are downloaded once from Mav
 against the published SHA-1 sums. A JDK 8 or newer is needed (java, javac, javap).
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -29,27 +30,36 @@ TOOLS = {
     'log4j-core': 'org/apache/logging/log4j/log4j-core/2.24.2/log4j-core-2.24.2.jar',
     'json': 'org/json/json/20231013/json-20231013.jar',
 }
+# MicroEmulator, to run the MIDlet on a desktop (tests/test_emulator.py): the launcher and what it loads, in class path order
+EMULATOR = ['microemulator', 'microemu-javase-swing', 'microemu-javase', 'microemu-midp', 'microemu-cldc', 'microemu-device-large',
+            'microemu-device-resizable', 'microemu-device-minimum']
+for _name in EMULATOR:
+    TOOLS[_name] = f'org/microemu/{_name}/2.0.4/{_name}-2.0.4.jar'
 
 # What CLDC 1.1 has of the classes with a big API: the members this code base may use. Anything else is reported.
 ALLOWED = {
-    'java/lang/Object': {'<init>'},
+    'java/lang/Object': {'<init>', 'getClass', 'toString', 'equals', 'hashCode'},
     'java/lang/Math': {'sqrt', 'floor', 'ceil', 'abs', 'min', 'max', 'sin', 'cos', 'tan'},
-    'java/lang/String': {'charAt', 'length', 'indexOf', 'trim', 'valueOf', 'toString', 'equals', 'substring', 'getBytes', '<init>'},
+    'java/lang/String': {'charAt', 'length', 'indexOf', 'trim', 'valueOf', 'toString', 'equals', 'substring', 'concat', '<init>'},
     'java/lang/StringBuffer': {'<init>', 'append', 'toString', 'setLength', 'length'},
     'java/lang/Float': {'intBitsToFloat', 'floatToIntBits', 'isNaN', 'isInfinite'},
     'java/lang/Double': {'longBitsToDouble', 'doubleToLongBits', 'POSITIVE_INFINITY'},
-    'java/lang/System': {'arraycopy', 'currentTimeMillis'},
-    'java/lang/Thread': {'<init>', 'start'},
+    'java/lang/System': {'arraycopy', 'currentTimeMillis', 'out'},
+    'java/lang/Thread': {'<init>', 'start', 'sleep'},
     'java/lang/Runnable': {'run'},
-    'java/lang/Throwable': {'toString', 'getMessage'},
+    'java/lang/Throwable': {'toString', 'getMessage', 'printStackTrace'},
+    'java/io/PrintStream': {'println', 'print'},
     'java/util/Vector': {'<init>', 'addElement', 'elementAt', 'size'},
     'java/io/InputStream': {'read', 'close'},
+    'java/io/OutputStream': {'write', 'flush', 'close'},
+    'java/io/DataInputStream': {'<init>', 'readInt', 'readFloat', 'readFully', 'close'},
+    'java/io/DataOutputStream': {'<init>', 'writeInt', 'writeFloat', 'flush', 'close'},
     'java/io/ByteArrayOutputStream': {'<init>', 'write', 'toByteArray'},
     'java/io/IOException': {'<init>'},
     'java/lang/Class': {'getResourceAsStream'},
 }
 SAFE_CLASSES = {'java/lang/RuntimeException', 'java/lang/IllegalArgumentException', 'java/lang/Exception', 'java/lang/Error',
-                'java/lang/Integer', 'java/lang/Long', 'java/lang/Boolean', 'java/lang/Character', 'java/lang/Byte', 'java/lang/Short'}
+                'java/lang/InterruptedException', 'java/lang/Integer', 'java/lang/Long', 'java/lang/Boolean', 'java/lang/Character', 'java/lang/Byte', 'java/lang/Short'}
 OUR_CLASSES = ('v0id/', 'v0text/', 'V0id', 'javax/microedition/')
 
 
@@ -100,6 +110,12 @@ def conformance(classes, javap=None):
                     problems.add(f'{owner}.{member}')
             elif kind != 'Class' or owner not in ('java/lang/Object',):
                 problems.add(f'{owner}' + (f'.{member}' if member else '') + ' (not a CLDC class or not allowed here)')
+    # class files of version 47 (Java 1.3) cannot load a class literal with ldc (that needs version 49): the phone's verifier throws
+    for start in range(0, len(names), 40):
+        out = subprocess.run([javap, '-c', '-p', *names[start:start + 40]], capture_output=True, text=True, check=True).stdout
+        for line in out.splitlines():
+            if re.search(r'\bldc(_w)?\s+#\d+\s+// class ', line):
+                problems.add('a class literal (ldc of a class): ' + line.split('// class', 1)[1].strip() + ' (illegal in class file version 47; use getClass() on an instance)')
     return sorted(problems)
 
 
@@ -132,20 +148,24 @@ def build(folder, out=None, cache=None, keep_api=False):
     done = subprocess.run([java, '-cp', os.pathsep.join(jars), 'proguard.ProGuard', f'@{config}'], capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError('ProGuard failed:\n' + (done.stdout + done.stderr)[-4000:])
-    name = 'V0id'
-    midlet = 'V0idMidlet'
+    package = {'name': 'V0id', 'midlet': 'V0idMidlet', 'jad': {}}
+    if os.path.exists(os.path.join(folder, 'package.json')):
+        with open(os.path.join(folder, 'package.json'), encoding='utf-8') as stream:
+            package.update(json.load(stream))
+    name, midlet = package['name'], package['midlet']
     manifest = (f'MIDlet-1: {name}, , {midlet}\nMIDlet-Name: {name}\nMIDlet-Vendor: v0id\nMIDlet-Version: 1.0.0\n'
                 'MicroEdition-Configuration: CLDC-1.1\nMicroEdition-Profile: MIDP-2.0\n')
+    extra = ''.join(f'{k}: {v}\n' for k, v in package['jad'].items())     # attributes the phone's owner edits live in the JAD
     jar = os.path.join(out, f'{name}.jar')
     with zipfile.ZipFile(shrunk) as src, zipfile.ZipFile(jar, 'w', zipfile.ZIP_DEFLATED) as dst:
         dst.writestr('META-INF/MANIFEST.MF', manifest)
         for item in src.infolist():
             if not item.filename.startswith('META-INF/'):
                 dst.writestr(item.filename, src.read(item))
-        for resource in sorted(os.listdir(os.path.join(folder, 'res'))):
+        for resource in sorted(os.listdir(os.path.join(folder, 'res'))) if os.path.isdir(os.path.join(folder, 'res')) else []:
             dst.write(os.path.join(folder, 'res', resource), resource)
     with open(os.path.join(out, f'{name}.jad'), 'w', encoding='utf-8') as stream:
-        stream.write(manifest + f'MIDlet-Jar-URL: {name}.jar\nMIDlet-Jar-Size: {os.path.getsize(jar)}\n')
+        stream.write(manifest + extra + f'MIDlet-Jar-URL: {name}.jar\nMIDlet-Jar-Size: {os.path.getsize(jar)}\n')
     return jar
 
 

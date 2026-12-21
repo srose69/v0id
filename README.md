@@ -229,10 +229,34 @@ to be small: the shipped `v0id-pocket` (0.24M parameters) is about 0.5 MB in fp1
 weights stay in one `byte[]` and every matrix is decoded a row at a time. The kernels, the tokenizer and the sampler are the same
 files as the desktop Java ones, written in the CLDC subset.
 
-What is verified: the generated code and the post-processed bytecode (version 47) compute the model like PyTorch on a JVM, the
-text layer matches the reference, the build gate rejects what CLDC lacks. What is not: the MIDlet has not been run on a phone or
-an emulator (there is no display here), so the screen code is unexercised and the speed on real hardware is unmeasured; expect
-seconds per token on an old handset.
+The chat screen is drawn on a `Canvas` (a header with the state, your messages as blue bubbles on the right, the model's as white
+ones on the left with word wrap, the reply growing token by token, a typing indicator, scrolling with the keys or a drag, a footer
+with tokens/s), text goes in through a `TextBox`, soft keys are ordinary MIDP commands.
+
+What is verified: the generated code and the post-processed bytecode (version 47) compute the model like PyTorch on a JVM, the text
+layer matches the reference, the build gate rejects what CLDC lacks, and the MIDlet runs in **MicroEmulator** on a virtual display
+(`tests/test_java.py`, driven by clicks and typing, screenshots checked). That run found a real bug the other checks could not: a
+class literal in a version-47 class file is a `VerifyError` on a phone; the build now rejects it. What is not: a real handset, so the
+speed there is unmeasured (expect seconds per token on an old one).
+
+### A model bigger than one phone's heap: shards
+
+A heap belongs to one VM, so the MIDlets of a suite share it and splitting a model inside one phone gains nothing. Split it over
+**several VMs** instead, each holding the weights of a few layers in its own RAM, the hidden state travelling between them as bytes:
+
+```bash
+python chat.py model.srs --backend javashards --shards 3 --export phones/      # --provision keeps the weights out of the JARs
+# phones/shard0 .. shardN-1   one MIDlet each:  V0idShardN.jar / .jad     phones/client   the chat screen + tokenizer: V0idClient.jar
+# phones/desktop/run-local.sh the same shards as plain Java processes on a PC (BASE_PORT=...); phones/provision.py sends weights
+```
+
+Each shard listens on the port in its JAD (`Shard-Listen`) and connects to the next one (`Shard-Next`, a `socket://host:port` URL
+or anything else the Generic Connection Framework opens); the client points at the first (`Shard-First`). The split never cuts a
+`kv_from` group, the first shard holds the token tables, the last one the head. Weights come from the JAR, from the record store
+(RMS, loaded whole into RAM at start), or are sent once to a waiting shard (`--provision`, `python provision.py HOST PORT FILE`) and
+kept in RMS, so the JAR can stay small. Verified: the model split over separate JVM processes chained over TCP matches PyTorch on every
+layer layout, and the exported desktop runner serves it; the shard and client MIDlets build. Not verified: shards in emulators or
+on real phones talking to each other, Bluetooth links, and speed (a token crosses every link twice).
 
 ## In a web page
 
@@ -330,7 +354,9 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest` (224 tests, about a minute: they run on 4 workers through pytest-xdist, `-n 0` for one process); with
+Tests: `pytest` (265 tests, about a minute and a half: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --changed`** runs
+only what the files you touched need (`--changed origin/main` before a pull request; rules in `tests/changed.py`, so a change to `primitives/go`
+is a few seconds of Go tests, a change to `text/js` the JavaScript ones; shared code runs everything, docs nothing); with
 `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is
 checked against the PyTorch model on every layer layout; a new backend joins by adding its name to `BACKENDS` in
 `tests/test_runtime.py`, and a new language port of the text layer by reading `tests/text_fixtures.py`. Kernel builds take a

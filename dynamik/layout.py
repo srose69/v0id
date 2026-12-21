@@ -31,9 +31,12 @@ class Blob:
 
 
 class Layout:
-    def __init__(self, cfg, state, dense=False, fuse=False):
+    def __init__(self, cfg, state, dense=False, fuse=False, scope=None):
         """dense=True stores every matrix as f32 (for backends that cannot decode f16 / NVFP4)."""
         self.cfg, self.state, self.blob, self.e, self.dense, self.fuse = cfg, state, Blob(), {}, dense, fuse
+        # scope = (first, last, a, b): the weights of one shard of a model split by layers (layers a..b-1; the first shard also holds
+        # the token tables, the last one the head and the tied embedding); None = the whole model
+        self.scope = scope
         self._build()
         self.data = self.blob.build()
 
@@ -98,10 +101,13 @@ class Layout:
     def _build(self):
         c, s = self.cfg, self.state
         D, V = c.dim, c.vocab_size
-        self.mat('embed', 'embedding.weight', V, c.embedding_dim)
-        self.mat('embproj', 'embedding_proj.weight', D, c.embedding_dim)
+        first, last, lo, hi = self.scope or (True, True, 0, len(c.layers))
+        if first or last:
+            self.mat('embed', 'embedding.weight', V, c.embedding_dim)
+        if first:
+            self.mat('embproj', 'embedding_proj.weight', D, c.embedding_dim)
         ple = c.ple_layers
-        if ple:
+        if ple and first:
             n, p = len(ple), c.ple_dim
             self.mat('ple_table', 'ple.token_table.weight', V, n * p)
             if self.e['ple_table']['fmt'] == 'q4':
@@ -109,6 +115,8 @@ class Layout:
             self.mat('ple_proj', 'ple.embedding_proj.weight', n * p, D)
             self.vec('ple_norm', self.f32('ple.projection_norm.weight'))
         for i, layer in enumerate(c.layers):
+            if not lo <= i < hi:
+                continue
             b, f = f'block{i + 1}', f'l{i}'
             if layer.type == 'block':
                 a = layer.attn
@@ -153,6 +161,9 @@ class Layout:
                 self.mat(f'{f}_pg', f'{b}.ple_read.gate.weight', p, D)
                 self.mat(f'{f}_po', f'{b}.ple_read.out_proj.weight', D, p)
                 self.vec(f'{f}_pn', self.f32(f'{b}.ple_read.output_norm.weight'))
+        if not last:
+            self._tables(lo, hi)
+            return
         if c.residual.type == 'mhc':
             n = c.residual.streams
             self.mat('hc_w', 'hc_head.weight', n, n * D, small=True)
@@ -164,7 +175,11 @@ class Layout:
         self.vec('ln_w', self.f32('head.norm.weight'))
         self.vec('ln_b', self.f32('head.norm.bias'))
         self.vec('dec_b', self.f32('head.decoder.bias'))
-        if c.max_window:
+        self._tables(lo, hi)
+
+    def _tables(self, lo, hi):
+        c = self.cfg
+        if any(layer.attn for layer in c.layers[lo:hi]) and c.max_window:
             cos, sin = cos_sin_table(c.head_dim, c.rope, c.context_len)
             self.vec('cos', cos)
             self.vec('sin', sin)

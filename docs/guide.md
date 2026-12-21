@@ -219,6 +219,16 @@ no `Math.exp` / `tanh`, no string concatenation) and one generator (`dynamik/jav
   have, ProGuard `-microedition` (preverify, class version 1.3, shrink, obfuscate), the JAR with its resources and the JAD. Tools
   come from Maven Central (SHA-1 checked) and are cached in `~/.cache/v0id/jme`.
 
+**Sharding over several VMs** (`--backend javashards`, `dynamik/java.py` `ShardGen`): layers lo..hi-1 become a class `Shard` with its own
+`Layout` (the weights of its layers, plus the token tables in the first and the head with the tied embedding in the last), its own K/V
+caches (a `kv_from` group stays together: `shard_ranges` only cuts where no later layer reads an earlier one's K/V), and one method,
+`process(ShardState)`. What a shard hands on is the hidden state `[Tc][S][D]`, the schedule (`Tc`, `p0`, `prow0`, `pstep`, which the layers
+of the token schedule change) and the per-layer embedding inputs of the slots later shards read; a call that wants no logits ends in the
+shard holding the last K/V owner. `Wire` (big-endian ints and floats over `DataInput/OutputStream`) is the frame, `ShardServer` the loop of
+a shard (read, process, forward, relay the answer), `ShardClient` has the signature of `Model.forward`. The transport is whatever gives
+two streams: sockets in the tests and the desktop runner, `Connector.open("socket://...")` in the MIDlets (any GCF URL works).
+`V0idWeights` loads the weights from the JAR or the record store (RMS) into one `byte[]`, or receives them once (op 3) and stores them.
+
 `tokenizer.bin` (`dynamik/tokbin.py`) is the tokenizer in a form a phone reads without a JSON parser: the byte of every token, the
 ids of the merges and the Unicode ranges of `\p{L}` and `\p{N}`, so the pre-tokenizer is exact on every code point. Both
 flavors are compared with PyTorch on every layer layout, in fp32, fp16 and NVFP4; the text layer against the Python reference on the

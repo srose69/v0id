@@ -134,6 +134,8 @@ def main():
     what.add_argument('--export', metavar='DIR', help='write libv0id.so + weights.bin + v0id.h + config for embedding')
     parser.add_argument('--backend', choices=BACKENDS, default='cpp')
     parser.add_argument('--threads', type=int, help='CPU threads (default: min(cores, 8))')
+    parser.add_argument('--shards', type=int, default=2, help='javashards: split the model into up to this many shards')
+    parser.add_argument('--provision', action='store_true', help='javashards export: keep the weights out of the JARs, send them over the network once')
     parser.add_argument('--rebuild', action='store_true', help='regenerate and recompile the kernels')
     parser.add_argument('--tokens', type=int)
     parser.add_argument('--temperature', type=float, default=.8)
@@ -155,7 +157,11 @@ def main():
         return
     t_load = time.perf_counter() - t0
     t0 = time.perf_counter()
-    session = create(args.backend, cfg, state, args.bundle, threads=args.threads, rebuild=args.rebuild)
+    if args.export and args.backend == 'javashards':
+        from dynamik.export import export_shards
+        print(export_shards(cfg, state, meta, tokenizer_json, args.export, args.shards, args.provision))
+        return
+    session = create(args.backend, cfg, state, args.bundle, threads=args.threads, rebuild=args.rebuild, shards=args.shards)
     del state
     t_build = time.perf_counter() - t0
     if args.stats or args.bench:
