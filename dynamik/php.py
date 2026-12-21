@@ -49,6 +49,8 @@ class PhpGen(Gen):
             kind = key[-1] if re.fullmatch(r'l\d+_x\d+[wdbf]', key) else None   # expert matrix: w plain, d down, b bits, f fused
             if val['t'] == 'vec':
                 w(f"    $W['{key}'] = v0_load_vec($blob, {val['off']}, {val['n']});")
+                if key == 'dec_b' and self.blas:
+                    w(f"    $W['dec_b_buf'] = v0_blas_vec($blob, {val['off']}, {val['n']});   // the head's bias is added inside BLAS")
             elif val['t'] == 'mat':
                 if (kind == 'f' and not self.blas) or (kind == 'w' and self.blas):
                     continue                      # the plain or the fused expert matrix, whichever this mode does not use
@@ -62,6 +64,10 @@ class PhpGen(Gen):
                 layer = int(key[1:key.index('_')])
                 hidden = c.layers[layer].ffn.hidden
                 w(f"    $W['{key}'] = v0_load_bytes($blob, {val['off']}, {hidden * 4 * (D // 8)});")
+        for i, layer in enumerate(c.layers):
+            if layer.attn and layer.attn.kv_from is None:       # q, k, v in one matrix: one product per row
+                w(f"    $W['l{i}_wqkv'] = v0_cat([$W['l{i}_wq'], $W['l{i}_wk'], $W['l{i}_wv']]);")
+                w(f"    unset($W['l{i}_wq'], $W['l{i}_wk'], $W['l{i}_wv']);")
         for i in range(len(c.layers)):
             f, n_exp, shared, ne, topk = self.ffn_info(i)
             h = c.layers[i].ffn.hidden
@@ -101,13 +107,17 @@ class PhpGen(Gen):
         o, kev, koff, caps = self.kv_source(i)
         owns = a.kv_from is None
         w(f'if (count({rows}) > 0) {{')
-        w(f'    $hs = [];')
+        w('    $hs = []; $qs = []; $mp = [];')
         w(f'    foreach ({rows} as $r) {{')
         self.residual_in(f'{f}_ra', f'{f}_an', '$r')
-        w(f'        $hs[$r] = $h;')
+        w('        $hs[$r] = $h;')
+        if self.mhc:
+            w('        $mp[$r] = [$post, $res];')
         if owns:
-            w(f"        $k = v0_rope(v0_gemv($W['{f}_wk'], $h), {KVH}, {HD}, $COS, $SIN, $pos0 + $r);")
-            w(f"        $v = v0_gemv($W['{f}_wv'], $h);")
+            w(f"        $qkv = v0_gemv($W['{f}_wqkv'], $h);   // q | k | v from one product")
+            w(f'        $qs[$r] = array_slice($qkv, 0, {H * HD});')
+            w(f'        $k = v0_rope(array_slice($qkv, {H * HD}, {KVH * HD}), {KVH}, {HD}, $COS, $SIN, $pos0 + $r);')
+            w(f'        $v = array_slice($qkv, {H * HD + KVH * HD}, {KVH * HD});')
             w(f'        $slot = intdiv($pos0 + $r - {koff}, {kev});')
             w(f'        for ($g = 0; $g < {KVH}; ++$g) {{')
             if self.blas:
@@ -117,10 +127,13 @@ class PhpGen(Gen):
                 w(f"            $KC[{o}][$g][$slot] = array_slice($k, $g * {HD}, {HD});")
                 w(f"            $VC[{o}][$g][$slot] = array_slice($v, $g * {HD}, {HD});")
             w('        }')
+        else:
+            w(f"        $qs[$r] = v0_gemv($W['{f}_wq'], $h);")
         w('    }')
         w(f'    foreach ({rows} as $r) {{')
-        self.residual_in(f'{f}_ra', f'{f}_an', '$r')
-        w(f"        $q = v0_rope(v0_gemv($W['{f}_wq'], $h), {H}, {HD}, $COS, $SIN, $pos0 + $r);")
+        if self.mhc:
+            w('        [$post, $res] = $mp[$r];')
+        w(f"        $q = v0_rope($qs[$r], {H}, {HD}, $COS, $SIN, $pos0 + $r);")
         w(f'        $qpos = $pos0 + $r;')
         w(f'        $att = [];')
         w(f'        for ($hh = 0; $hh < {H}; ++$hh) {{')
@@ -220,7 +233,7 @@ class PhpGen(Gen):
         else:
             w('$COS = []; $SIN = [];')
         w('')
-        w('function forward(array $ids, int $pos0, bool $want): array')
+        w('function forward(array $ids, int $pos0, bool $want): string')
         w('{')
         w('    global $W, $KC, $VC, $COS, $SIN;')
         w('    $T = count($ids);')
@@ -237,7 +250,7 @@ class PhpGen(Gen):
         for i, layer in enumerate(c.layers):
             self.emit_layer(i, layer, last_owner)
         w('    if (!$want) {')
-        w('        return [];')
+        w("        return '';")
         w('    }')
         hc = ("$W['hc_w'], $W['hc_a'], $W['hc_b']" if self.mhc else 'null, null, null')
         w(f"    $y = v0_head_vector({S}, {D}, {'true' if self.mhc else 'false'}, {hc}, $W['final_norm'], $W['dense'], $W['dense_b'], $W['ln_w'], $W['ln_b'], EPS, $x[$T - 1]);")

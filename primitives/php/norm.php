@@ -26,11 +26,10 @@ function v0_mhc_maps(int $S, int $iters, array $W, array $alpha, array $bias, ar
         $ss += $x[$i] * $x[$i];
     }
     $r = 1.0 / sqrt($ss / $n + $eps);
-    $normed = [];
-    for ($i = 0; $i < $n; ++$i) {
-        $normed[] = $x[$i] * $r;
+    $d = v0_gemv($W, $x);                     // W (x r) = r (W x): scale the 24 outputs, not the 1024 inputs
+    foreach ($d as $i => $v) {
+        $d[$i] = $v * $r;
     }
-    $d = v0_gemv($W, $normed);
     $pre = [];
     $post = [];
     for ($s = 0; $s < $S; ++$s) {

@@ -137,15 +137,15 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
-| `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 350 | 520 | i5-14600KF, main + 2 worker processes |
-| `php` + system BLAS | works | the same through the stock netlib `libblas` | 215 | 285 | i5-14600KF, main + 4 worker processes |
-| `php`, pure loops | works | no FFI at all, opcache JIT | 52 | 63 | i5-14600KF, main + 4 worker processes |
+| `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
+| `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
+| `php`, pure loops | works | no FFI at all, opcache JIT | 69 | 65 | i5-14600KF, main + 4 worker processes |
 | `rust` | open | write it: generator + `primitives/rust/` | | | |
 
 Measured with the 33M model (`v0id-33m`), batch 1, greedy, fp32 weights, on an Intel Core i5-14600KF (6
 performance + 8 efficiency cores, 20 threads, up to 5.3 GHz) and a Tesla P4. Decode is tokens generated per second after a
 64-token prompt, prefill is prompt tokens per second for a 256-token prompt (PHP: 32 tokens); `chat.py MODEL.srs --bench` reproduces
-the first two. PHP cannot share memory between threads, so its parallelism is worker processes forked after the weights load (shared copy-on-write) that take the experts of an MoE layer and slices of the vocabulary product; a token is a chain of ~90 small dependent operations, so that is worth +10-35 %, not a multiple (with one process: 315 / 183 / 40). Its OpenBLAS was the one shipped with scipy (`V0ID_BLAS=/path/to/libscipy_openblas*.so`; an installed `libopenblas.so.0` is picked up automatically). Real chat is a little slower because sampling runs in numpy (~40 µs per token). An NVFP4
+the first two. PHP cannot share memory between threads, so its parallelism is worker processes forked after the weights load (shared copy-on-write) that take the experts of an MoE layer and slices of the vocabulary product; a token is a chain of ~90 small dependent operations, so that is worth +20-70 %, not a multiple (with one process: 360 / 198 / 41). Its OpenBLAS was the one shipped with scipy (`V0ID_BLAS=/path/to/libscipy_openblas*.so`; an installed `libopenblas.so.0` is picked up automatically). Real chat is a little slower because sampling runs in numpy (~40 µs per token). An NVFP4
 bundle is 74 MiB against 93 MiB in fp32 for the same model. Every backend matches the PyTorch model to float32
 rounding (fp16 weights ~1e-3; NVFP4 computed on the packed codes agrees with the quantization-aware forward
 to 1e-6).

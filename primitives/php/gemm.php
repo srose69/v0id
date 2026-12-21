@@ -27,6 +27,12 @@ function v0_gemv_rows(array $W, int $start, int $count, array $x): array
     return v0_gemv(array_slice($W, $start, $count), $x);
 }
 
+/** Matrices of equal width stacked into one (either representation). */
+function v0_cat(array $mats): array
+{
+    return isset($mats[0]['b']) ? v0_blas_cat($mats) : array_merge(...$mats);
+}
+
 /** One row of a gather table kept packed in `$table = [blob, offset, width]` (embedding-style lookup). */
 function v0_gather(array $table, int $id): array
 {

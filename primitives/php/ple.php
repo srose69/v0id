@@ -35,7 +35,7 @@ function v0_ple_read(int $S, int $D, array $x, array $gate, array $out, array $n
         $g = v0_blas_gemm_rows($gate, $xs);
         foreach ($g as $s => $gs) {
             foreach ($gs as $j => $v) {
-                $g[$s][$j] = v0_gelu($v) * $ple[$j];
+                $g[$s][$j] = 0.5 * $v * (1.0 + tanh(0.7978845608028654 * ($v + 0.044715 * $v * $v * $v))) * $ple[$j];
             }
         }
         foreach (v0_blas_gemm_rows($out, $g) as $s => $os) {
@@ -50,7 +50,7 @@ function v0_ple_read(int $S, int $D, array $x, array $gate, array $out, array $n
         $xs = array_slice($x, $s * $D, $D);
         $g = v0_gemv($gate, $xs);
         foreach ($g as $j => $v) {
-            $g[$j] = v0_gelu($v) * $ple[$j];
+            $g[$j] = 0.5 * $v * (1.0 + tanh(0.7978845608028654 * ($v + 0.044715 * $v * $v * $v))) * $ple[$j];
         }
         $o = v0_rms(v0_gemv($out, $g), $norm, $eps);
         for ($j = 0; $j < $D; ++$j) {

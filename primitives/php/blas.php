@@ -55,6 +55,30 @@ function v0_blas_mat(string $blob, int $off, int $rows, int $cols): array
     return ['b' => $buf, 'r' => $rows, 'c' => $cols];
 }
 
+function v0_blas_vec(string $blob, int $off, int $n)
+{
+    $buf = FFI::new('float[' . $n . ']', false);
+    FFI::memcpy($buf, substr($blob, $off, $n * 4), $n * 4);
+    return $buf;
+}
+
+/** Matrices with equal column counts stacked row-wise into one (q, k, v in a single product). */
+function v0_blas_cat(array $mats): array
+{
+    $rows = 0;
+    foreach ($mats as $m) {
+        $rows += $m['r'];
+    }
+    $cols = $mats[0]['c'];
+    $buf = FFI::new('float[' . ($rows * $cols) . ']', false);
+    $at = 0;
+    foreach ($mats as $m) {
+        FFI::memcpy(FFI::addr($buf[$at]), $m['b'], $m['r'] * $cols * 4);
+        $at += $m['r'] * $cols;
+    }
+    return ['b' => $buf, 'r' => $rows, 'c' => $cols];
+}
+
 function v0_blas_gemv(array $M, array $x): array
 {
     FFI::memcpy(V0Blas::$x, pack('g*', ...$x), $M['c'] * 4);

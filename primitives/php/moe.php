@@ -37,8 +37,8 @@ function v0_swimglu_hidden(array $W, array $bits, int $K, array $x): array
                 }
             }
         }
-        $t[$j] = $g0 * v0_sigmoid($g0) * ($full - $g0) + $g1 * v0_sigmoid($g1) * ($full - $g1)
-            + $g2 * v0_sigmoid($g2) * ($full - $g2) + $g3 * v0_sigmoid($g3) * ($full - $g3);
+        $t[$j] = $g0 / (1.0 + exp(-$g0)) * ($full - $g0) + $g1 / (1.0 + exp(-$g1)) * ($full - $g1)
+            + $g2 / (1.0 + exp(-$g2)) * ($full - $g2) + $g3 / (1.0 + exp(-$g3)) * ($full - $g3);
     }
     return $t;
 }
@@ -56,8 +56,8 @@ function v0_expert(array $ex, int $K, array $x): array
             $g1 = $y[2 * $H + $j];
             $g2 = $y[3 * $H + $j];
             $g3 = $y[4 * $H + $j];
-            $t[$j] = $g0 * v0_sigmoid($g0) * ($full - $g0) + $g1 * v0_sigmoid($g1) * ($full - $g1)
-                + $g2 * v0_sigmoid($g2) * ($full - $g2) + $g3 * v0_sigmoid($g3) * ($full - $g3);
+            $t[$j] = $g0 / (1.0 + exp(-$g0)) * ($full - $g0) + $g1 / (1.0 + exp(-$g1)) * ($full - $g1)
+                + $g2 / (1.0 + exp(-$g2)) * ($full - $g2) + $g3 / (1.0 + exp(-$g3)) * ($full - $g3);
         }
         return v0_gemv($ex[1], $t);
     }

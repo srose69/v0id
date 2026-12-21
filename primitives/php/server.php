@@ -25,7 +25,7 @@ function v0_serve(callable $forward): void
         }
         $ids = $T > 0 ? array_values(unpack('V*', v0_read(4 * $T))) : [];
         $logits = $forward($ids, $pos0, $want === 1);
-        fwrite(STDOUT, $want === 1 ? pack('g*', ...$logits) : 'ok!!');
+        fwrite(STDOUT, $want === 1 ? $logits : 'ok!!');   // forward() returns the float32 bytes of the logits
         fflush(STDOUT);
     }
 }
