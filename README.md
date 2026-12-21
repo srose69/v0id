@@ -31,7 +31,7 @@ kernels are produced from the config, not written for a fixed shape.
   language: a backend is a generator plus those primitives, and the test-suite checks any backend
   against the PyTorch model on every layer layout automatically.
 - **Embed anywhere.** `chat.py --export DIR` writes `libv0id.so`, `weights.bin` and a C header. The
-  ABI is three functions. Call it from C, C++, Rust, Go, Zig, Python, Node, Java, C#, a game engine, a
+  ABI is three functions. Call it from C, C++, Rust, Go, Zig, Python, Node, Java, C#, PHP (through FFI), a game engine, a
   plugin host: anything that can load a shared library. The library is the forward pass and the KV
   cache and nothing else: no Python, no framework, no runtime dependency for that part. Tokenization,
   detokenization and sampling stay with the host (`tokenizer.json` is a standard Hugging Face file,
@@ -123,7 +123,7 @@ v0id_forward(ctx, &next_id, 1, n, 1, logits);         /* the KV cache is address
 ```
 
 The same weights and the same call sequence work from any language with a C FFI (checked here from
-C and from plain `ctypes`; the CUDA library takes `(weights, bytes, device)` instead of `threads`, see
+C, from plain `ctypes` and from PHP's FFI; the CUDA library takes `(weights, bytes, device)` instead of `threads`, see
 the generated header). Tokenization is up to the host: `tokenizer.json` is a standard Hugging Face
 tokenizers file.
 
@@ -137,6 +137,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch |
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 decoded with integer arithmetic |
 | `cuda` | works | warp-per-row kernels on the same formats |
+| `php` | works | the kernels in plain PHP (`primitives/php`), served by a long-lived `php` process; opcache JIT makes the 33M model run at ~40 tokens/s; slow by design, readable by anyone |
 | `rust` | open | write it: generator + `primitives/rust/` |
 
 The 33M model on an i5-14600KF with 8 threads: ~4600 tokens/s decode (0.16 ms in the library) and
@@ -173,8 +174,8 @@ pack.py         checkpoint -> .srs
 chat.py         chat, completion, benchmark, export
 models/         the architecture: config, layers, RoPE/YaRN, PLE; configs/*.yaml
 training/       data, optimizers, NVFP4 QAT
-dynamik/        generators (cpp zig cuda rust), weight layout, session, export
-primitives/     hand-written kernels: cpp/ zig/ cuda/ rust/
+dynamik/        generators (cpp zig cuda php rust), weight layout, session, export
+primitives/     hand-written kernels: cpp/ zig/ cuda/ php/ rust/
 tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```

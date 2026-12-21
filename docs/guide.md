@@ -139,6 +139,8 @@ software prefetch runs two rows ahead; threads spin ~10 ms between calls and the
 
 **zig** (`primitives/zig`): the same SPMD design written with `@Vector(8, f32)`, comptime sizes and `@prefetch`; `v0id.zig` is the public surface, the other files are `base` (vector math), `par` (pool), `gemm` (formats, row dots), `norm`, `attention`, `moe`, `ple`, `head`. NVFP4 magnitudes are rebuilt from the three code bits with integer arithmetic on the float exponent and mantissa, no table or permute needed. Built with `zig build-lib -O ReleaseFast -mcpu=native -lc` (libc is needed for threads in a shared library); `V0ID_ZIG_MODE=ReleaseSafe` turns on runtime checks while debugging.
 
+**php** (`primitives/php`: `base gemm norm attention moe ple head server`): the same forward pass in plain PHP. The generated `model.php` loads a dense float32 blob (NVFP4 / fp16 are decoded at load, the PLE table stays packed and is gathered row by row), keeps the KV caches as PHP arrays and serves `forward` over stdin/stdout to the Python session. It is the slowest backend by far and is meant to be read, run where only PHP exists, and tuned: with `opcache.jit=tracing` (the default here; `V0ID_PHP_JIT=function|disable` to compare) the 33M model decodes at ~40 tokens/s, 3× the no-JIT speed. A PHP program that wants speed instead can load the exported native library with `FFI::cdef` and call the three functions.
+
 **cuda** (`primitives/cuda`, files `base gemm norm embed attention moe head`): a warp owns a weight row, each lane reads 8 consecutive weights, the row is
 reduced with shuffles and reused for all tokens of the call. Attention is one block per (query, head) with
 scores in shared memory; routing and expert dispatch are per-token kernels reading expert tables from

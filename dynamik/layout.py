@@ -31,8 +31,9 @@ class Blob:
 
 
 class Layout:
-    def __init__(self, cfg, state):
-        self.cfg, self.state, self.blob, self.e = cfg, state, Blob(), {}
+    def __init__(self, cfg, state, dense=False):
+        """dense=True stores every matrix as f32 (for backends that cannot decode f16 / NVFP4)."""
+        self.cfg, self.state, self.blob, self.e, self.dense = cfg, state, Blob(), {}, dense
         self._build()
         self.data = self.blob.build()
 
@@ -47,6 +48,7 @@ class Layout:
     def mat(self, key, name, rows, cols, small=False):
         """Matrix [rows, cols] stored under `name`; small=True forces f32."""
         s = self.state
+        small = small or self.dense
         if name in s:
             array = np.asarray(s[name])
             if tuple(array.shape) != (rows, cols):

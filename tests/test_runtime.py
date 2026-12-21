@@ -26,8 +26,18 @@ def _zig_available():
         return False
 
 
+def _php_available():
+    try:
+        from dynamik.php import php_command
+        php_command()
+        return True
+    except Exception:
+        return False
+
+
 BACKENDS = ['cpp', pytest.param('zig', marks=pytest.mark.skipif(not _zig_available(), reason='needs zig (pip install ziglang)')),
-            pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA'))]
+            pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA')),
+            pytest.param('php', marks=pytest.mark.skipif(not _php_available(), reason='needs php-cli'))]
 
 
 def variant(name):
@@ -225,3 +235,35 @@ def test_forward_rejects_out_of_range_calls_instead_of_corrupting_memory(tmp_pat
     assert session.lib.v0id_forward(session.ctx, ids.ctypes.data, 60, 10, 1, session.logits.ctypes.data) == 1     # beyond context_len 64
     with torch.no_grad():                      # and run() splits long inputs by itself
         np.testing.assert_allclose(session.run(long_prompt), model(torch.tensor([long_prompt]))[0, -1].numpy(), atol=3e-5)
+
+
+@pytest.mark.skipif(not _php_available(), reason='needs php-cli')
+def test_php_program_can_embed_the_exported_library_through_ffi(tmp_path, tok):
+    import subprocess as sp
+    from dynamik.export import export_runtime
+    from dynamik.php import php_command
+    check = sp.run([php_command(), '-d', 'ffi.enable=1', '-r', 'echo extension_loaded("FFI") ? "yes" : "no";'], capture_output=True, text=True)
+    if check.stdout != 'yes':
+        pytest.skip('php has no FFI extension')
+    _, session, meta = make_bundle(tmp_path, tok, variant('default'), backend='cpp')
+    ids = [2, 9, 10, 11, 12]
+    expected = session.run(ids)
+    export_runtime(session, config_from_dict(load_bundle(tmp_path / 'm.srs')[1]), meta, tok.to_str(), tmp_path / 'out', 'cpu')
+    vocab = tok.get_vocab_size()
+    (tmp_path / 'out' / 'embed.php').write_text(f"""<?php
+$ffi = FFI::cdef('void* v0id_create(const uint8_t* w, int threads); int v0id_forward(void* c, const int32_t* ids, int n, int pos0, int want, float* logits);', __DIR__ . '/libv0id.so');
+$bytes = file_get_contents(__DIR__ . '/weights.bin');
+$w = FFI::new('uint8_t[' . strlen($bytes) . ']', false);
+FFI::memcpy($w, $bytes, strlen($bytes));
+$ctx = $ffi->v0id_create($w, 2);
+$ids = FFI::new('int32_t[{len(ids)}]');
+foreach ({ids!r} as $i => $id) {{ $ids[$i] = $id; }}
+$logits = FFI::new('float[{vocab}]');
+$ffi->v0id_forward($ctx, $ids, {len(ids)}, 0, 1, $logits);
+$out = [];
+for ($i = 0; $i < {vocab}; ++$i) {{ $out[] = $logits[$i]; }}
+echo json_encode($out);
+""".replace('[2, 9, 10, 11, 12]', '[2, 9, 10, 11, 12]'))
+    done = sp.run([php_command(), '-d', 'ffi.enable=1', str(tmp_path / 'out' / 'embed.php')], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    np.testing.assert_allclose(json.loads(done.stdout), expected, atol=1e-6)

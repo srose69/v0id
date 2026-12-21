@@ -1,9 +1,9 @@
 """Dynamic kernels: generators that turn a model config into specialized source for a backend
-(``cpp``, ``zig``, ``cuda``, ``rust``), compile it once and load it. Hand-written primitives live in
+(``cpp``, ``zig``, ``cuda``, ``php``, ``rust``), compile it once and load it. Hand-written primitives live in
 ``primitives/<backend>/``; the generated code only composes them with the config's constants."""
 import os
 
-BACKENDS = ('cpp', 'zig', 'cuda', 'rust')
+BACKENDS = ('cpp', 'zig', 'cuda', 'php', 'rust')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -15,6 +15,9 @@ def create(backend, cfg, state, bundle_path, **options):
     if backend == 'zig':
         from . import zig
         return zig.build(cfg, state, bundle_path, **options)
+    if backend == 'php':
+        from . import php
+        return php.build(cfg, state, bundle_path, **options)
     if backend == 'cuda':
         from . import cuda
         return cuda.build(cfg, state, bundle_path, **options)
