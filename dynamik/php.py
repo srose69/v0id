@@ -161,7 +161,7 @@ class PhpGen(Gen):
         w(f'for ($loop = 0; $loop < {loops}; ++$loop) {{')
         w(f'    foreach ({rows} as $r) {{')
         self.residual_in(f'{f}_rf', f'{f}_fn', '$r')
-        w(f'        $branch = v0_ffn({D}, $h, {routed}, {router}, {bias}, {topk}, {shared_ex});')
+        w(f'        $branch = v0_ffn({D}, $h, {routed}, {router}, {bias}, {topk}, {shared_ex}, {i});')
         self.residual_out(f'{f}_rf', '$r', '$branch')
         if i in self.ple_slot:
             slot = self.ple_slot[i]
@@ -241,11 +241,11 @@ class PhpGen(Gen):
         w('    }')
         hc = ("$W['hc_w'], $W['hc_a'], $W['hc_b']" if self.mhc else 'null, null, null')
         w(f"    $y = v0_head_vector({S}, {D}, {'true' if self.mhc else 'false'}, {hc}, $W['final_norm'], $W['dense'], $W['dense_b'], $W['ln_w'], $W['ln_b'], EPS, $x[$T - 1]);")
-        w("    $logits = v0_gemv($W['embed'], $y);")
-        w("    foreach ($logits as $v => $s) { $logits[$v] = $s + $W['dec_b'][$v]; }")
+        w('    $logits = v0_head_logits($y);')
         w('    return $logits;')
         w('}')
         w('')
+        w('v0_par_start((int) ($argv[2] ?? 0));          // worker processes share the weights copy-on-write')
         w('v0_serve(\'forward\');')
         return '\n'.join(self.lines) + '\n'
 
@@ -253,11 +253,13 @@ class PhpGen(Gen):
 class PhpSession(Session):
     abi = 'php'
 
-    def __init__(self, cfg, layout, script, blob_path, command):
+    def __init__(self, cfg, layout, script, blob_path, command, workers=0):
         super().__init__()
         self.capacity, self.chunk, self.vocab = cfg.context_len, 128, cfg.vocab_size
         self.layout, self.script = layout, script
-        self.proc = subprocess.Popen(command + [script, blob_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.workers = workers
+        env = {**os.environ, 'OPENBLAS_NUM_THREADS': os.environ.get('V0ID_PHP_BLAS_THREADS', '1'), 'OMP_NUM_THREADS': '1'}
+        self.proc = subprocess.Popen(command + [script, blob_path, str(workers)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
 
     def _forward(self, ids, pos0, want_logits):
         ids = np.asarray(ids, np.uint32)
@@ -301,8 +303,10 @@ def blas_library():
     return done.stdout.strip() if done.returncode == 0 else ''
 
 
-def build(cfg, state, bundle_path, rebuild=False, **_):
-    blas = bool(blas_library())
+def build(cfg, state, bundle_path, rebuild=False, threads=None, **_):
+    """threads = processes in total (main + workers); default: main + 2 workers with OpenBLAS, main + 4 otherwise."""
+    library = blas_library()
+    blas = bool(library)
     layout = Layout(cfg, state, dense=True, fuse=blas)
     source = PhpGen(cfg, layout, blas).generate()
     command = [php_command(), '-d', 'ffi.enable=1', '-d', 'opcache.enable_cli=1', '-d', f"opcache.jit={os.environ.get('V0ID_PHP_JIT', 'tracing')}", '-d', 'opcache.jit_buffer_size=128M',
@@ -315,4 +319,9 @@ def build(cfg, state, bundle_path, rebuild=False, **_):
         with open(script, 'w', encoding='utf-8') as stream:
             stream.write(source)
     layout.data.tofile(blob_path)         # weights change with the bundle, not with the generated code
-    return PhpSession(cfg, layout, script, blob_path, command)
+    # measured on the 33M model: OpenBLAS products are fast enough that more than 2 workers only add traffic; the
+    # reference BLAS and the pure-PHP loops have heavier experts and keep gaining up to ~4
+    automatic = 2 if 'openblas' in library.lower() else 4
+    workers = max(0, (threads or automatic + 1) - 1) if os.environ.get('V0ID_PHP_WORKERS') is None else int(os.environ['V0ID_PHP_WORKERS'])
+    workers = min(workers, max(0, (os.cpu_count() or 1) - 1))
+    return PhpSession(cfg, layout, script, blob_path, command, workers)

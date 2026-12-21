@@ -279,3 +279,21 @@ def test_php_pure_loops_without_blas_agree_too(tmp_path, tok, name, monkeypatch)
         expected = model(ids)[0].numpy()
     np.testing.assert_allclose(session.run(ids[0].tolist()), expected[-1], atol=3e-5)
     assert 'FFI' not in open(session.script).read()           # the pure-PHP kernels use no FFI at all
+
+
+@pytest.mark.skipif(not _php_available(), reason='needs php-cli')
+@pytest.mark.parametrize('blas', ['1', '0'])
+def test_php_worker_processes_split_experts_and_the_vocabulary(tmp_path, tok, blas, monkeypatch):
+    monkeypatch.setenv('V0ID_PHP_BLAS', blas)
+    monkeypatch.setenv('V0ID_PHP_WORKERS', '3')
+    model, session, _ = make_bundle(tmp_path, tok, variant('default'), backend='php')
+    assert session.workers == 3
+    ids = torch.randint(7, tok.get_vocab_size(), (1, 29), generator=torch.Generator().manual_seed(6))
+    with torch.no_grad():
+        expected = model(ids)[0].numpy()
+    for i in range(29):                       # token by token: every MoE layer and the head go through the workers
+        np.testing.assert_allclose(session.run([int(ids[0, i])]), expected[i], atol=3e-5)
+    session.close()
+    import subprocess as sp
+    leftovers = sp.run(['pgrep', '-f', session.script], capture_output=True, text=True).stdout.split()
+    assert not leftovers, 'worker processes outlived the session'

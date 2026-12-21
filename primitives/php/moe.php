@@ -65,13 +65,14 @@ function v0_expert(array $ex, int $K, array $x): array
 }
 
 /**
- * FFN of one token. `$experts` are the routed experts (empty for a dense FFN), `$shared` the always-on expert
- * (or the single dense one). Routing: sigmoid affinities, top-k of affinity + bias, weights = affinities
- * renormalized over the selected experts.
+ * FFN of one token. `$routed` are the routed experts (empty for a dense FFN), `$shared` the always-on expert (or the
+ * single dense one). Routing: sigmoid affinities, top-k of affinity + bias, weights = affinities renormalized over the
+ * selected experts. With worker processes (parallel.php) the selected experts of layer `$layer` run concurrently.
  */
-function v0_ffn(int $K, array $x, array $routed, ?array $router, ?array $bias, int $topk, ?array $shared): array
+function v0_ffn(int $K, array $x, array $routed, ?array $router, ?array $bias, int $topk, ?array $shared, int $layer = -1): array
 {
     $out = array_fill(0, $K, 0.0);
+    $jobs = [];                                   // [expert index in the layer's list, weight]
     if ($routed) {
         $s = array_map('v0_sigmoid', v0_gemv($router, $x));
         $pick = [];
@@ -89,16 +90,25 @@ function v0_ffn(int $K, array $x, array $routed, ?array $router, ?array $bias, i
         }
         $total = max($total, 1e-9);
         foreach ($chosen as $e) {
-            $y = v0_expert($routed[$e], $K, $x);
-            $w = $s[$e] / $total;
-            foreach ($y as $d => $v) {
-                $out[$d] += $w * $v;
-            }
+            $jobs[] = [$e, $s[$e] / $total];
         }
     }
     if ($shared !== null) {
-        foreach (v0_expert($shared, $K, $x) as $d => $v) {
-            $out[$d] += $v;
+        $jobs[] = [count($routed), 1.0];
+    }
+    $experts = array_merge($routed, $shared !== null ? [$shared] : []);
+    $remote = ($layer >= 0 && V0Par::$n > 0) ? min(V0Par::$n, count($jobs) - 1) : 0;
+    for ($k = 0; $k < $remote; ++$k) {
+        v0_par_submit($k, 1, $layer, $jobs[$k][0], $x);
+    }
+    for ($k = $remote; $k < count($jobs); ++$k) {
+        foreach (v0_expert($experts[$jobs[$k][0]], $K, $x) as $d => $v) {
+            $out[$d] += $jobs[$k][1] * $v;
+        }
+    }
+    for ($k = 0; $k < $remote; ++$k) {
+        foreach (v0_par_collect($k) as $d => $v) {
+            $out[$d] += $jobs[$k][1] * $v;
         }
     }
     return $out;

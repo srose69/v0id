@@ -8,4 +8,5 @@ require_once __DIR__ . '/attention.php';
 require_once __DIR__ . '/moe.php';
 require_once __DIR__ . '/ple.php';
 require_once __DIR__ . '/head.php';
+require_once __DIR__ . '/parallel.php';
 require_once __DIR__ . '/server.php';
