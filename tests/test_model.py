@@ -147,3 +147,110 @@ def test_gated_windows_mix_timescales_per_head(random_model):
     assert (states['short'] - states['long']).abs().max() > 1e-3
     torch.nn.init.zeros_(attn.window_gate.bias)
     assert model(tokens).shape == (1, 24, 300)
+
+
+def round_robin(**extra):
+    """Three layers, each processing every third token with a different offset: KV block 1 holds tokens
+    0, 3, 6..., block 2 tokens 1, 4, 7..., block 3 tokens 2, 5, 8...; a fourth layer reads block 1's K/V."""
+    attn = {'heads': 2, 'kv_heads': 1, 'head_dim': 32, 'window': 64}
+    data = config_to_dict(small_config(residual={'type': 'plain'}, ple_dim=None, **extra))
+    data['layers'] = [
+        {'type': 'block', 'attn': dict(attn), 'ffn': {'kind': 'swimglu', 'hidden': 32}, 'keep': {'every': 3, 'offset': o}}
+        for o in range(3)] + [
+        {'type': 'block', 'attn': dict(attn, kv_from=0), 'ffn': {'kind': 'swimglu', 'hidden': 32}}]
+    return data
+
+
+def test_a_layer_sees_only_its_tokens_and_writes_only_those_to_kv(random_model):
+    model = random_model(round_robin())
+    seen = {}
+    for i, block in enumerate(model.blocks):
+        block.register_forward_hook(lambda m, args, kwargs, out, i=i: seen.update({i: (args[0].shape[1], kwargs.get('positions'), out[1])}),
+                                    with_kwargs=True)
+    model(ids(1, 20))
+    for i in range(3):
+        rows, positions, kv = seen[i]
+        expected = list(range(i, 20, 3))
+        assert rows == len(expected) and positions.tolist() == expected
+        assert kv[0].shape[2] == len(expected) and kv[2].tolist() == expected     # K/V only for the kept tokens
+    assert seen[3][1] is None and seen[3][0] == 20                                 # the unscheduled consumer sees all rows
+
+
+def test_skipped_tokens_pass_through_a_layer_unchanged(random_model):
+    data = round_robin()
+    data['layers'] = data['layers'][:1]
+    model = random_model(data)
+    captured = {}
+    model.final_norm.register_forward_pre_hook(lambda m, args: captured.update(x=args[0].detach()))
+    tokens = ids(2, 12)
+    model(tokens)
+    with torch.no_grad():
+        embedded = model.embedding_proj(model.embedding(tokens))
+    skipped = [p for p in range(12) if p % 3 != 0]
+    assert torch.equal(captured['x'][:, skipped], embedded[:, skipped])
+    assert not torch.equal(captured['x'][:, 0], embedded[:, 0])
+
+
+def test_schedule_keeps_causality_and_trains_every_parameter(random_model):
+    model = random_model(round_robin()).train()
+    base = ids(2, 24)
+    changed = base.clone()
+    changed[:, 17] = 11 if int(base[0, 17]) != 11 else 12
+    assert torch.equal(model(changed)[:, :17], model(base)[:, :17])
+    model(base).logsumexp(-1).mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_rows_without_a_visible_key_attend_to_nothing_instead_of_nan(random_model):
+    data = round_robin()
+    data['layers'][0]['keep']['offset'] = 2          # source K/V starts at position 2; the consumer starts at 0
+    model = random_model(data)
+    out = model(ids(1, 10))
+    assert torch.isfinite(out).all()
+
+
+def test_every_one_is_the_same_as_no_schedule(random_model):
+    plain = round_robin()
+    for layer in plain['layers']:
+        layer.pop('keep', None)
+    scheduled = {**plain, 'layers': [dict(layer, keep={'every': 1, 'offset': 0}) for layer in plain['layers']]}
+    a, b = random_model(plain), random_model(scheduled)
+    b.load_state_dict(a.state_dict())
+    tokens = ids(2, 16)
+    torch.testing.assert_close(a(tokens), b(tokens))
+
+
+def attn_mode(**extra):
+    """LoomFormer-style sparsity: every token runs every layer's FFN, only the selected tokens attend."""
+    data = round_robin(**extra)
+    for layer in data['layers'][:3]:
+        layer['keep']['mode'] = 'attn'
+    return data
+
+
+def test_attn_mode_gives_every_token_the_ffn_but_attention_only_to_selected_ones(random_model):
+    model = random_model(attn_mode())
+    seen = {}
+    for i, block in enumerate(model.blocks[:3]):
+        block.register_forward_hook(lambda m, args, kwargs, out, i=i: seen.update({i: (args[0].shape[1], kwargs['attn_rows'], out[1])}),
+                                    with_kwargs=True)
+        block.ffn.register_forward_hook(lambda m, args, out, i=i: seen.update({('ffn', i): args[0].shape[1]}))
+    model(ids(1, 20))
+    for i in range(3):
+        rows, selected, kv = seen[i]
+        assert rows == 20 and selected.tolist() == list(range(i, 20, 3))          # all rows in, 1/3 attend
+        assert kv[0].shape[2] == len(selected) and kv[2].tolist() == selected.tolist()   # K/V only for those
+        assert seen[('ffn', i)] == 20                                              # the FFN ran for every token
+
+
+def test_attn_mode_differs_from_skip_mode_and_stays_causal_and_trainable(random_model):
+    skip, gap = random_model(round_robin()), random_model(attn_mode())
+    gap.load_state_dict(skip.state_dict())
+    assert not torch.allclose(skip(ids(1, 18)), gap(ids(1, 18)))
+    model = gap.train()
+    base = ids(2, 24)
+    changed = base.clone()
+    changed[:, 19] = 11 if int(base[0, 19]) != 11 else 12
+    assert torch.equal(model(changed)[:, :19], model(base)[:, :19])
+    model(base).logsumexp(-1).mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

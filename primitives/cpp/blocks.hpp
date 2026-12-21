@@ -135,6 +135,10 @@ inline void attend(const float* q, const float* kc, const float* vc, int start, 
   __m256 qv[NV];
   for (int i = 0; i < NV; ++i) qv[i] = _mm256_loadu_ps(q + i * 8);
   int n = end - start;
+  if (n <= 0) {   // no visible key: the attention contributes zero
+    for (int i = 0; i < NV; ++i) _mm256_storeu_ps(out + i * 8, _mm256_setzero_ps());
+    return;
+  }
   float top = -1e30f;
   for (int p = 0; p < n; ++p) {
     const float* kp = kc + size_t(start + p) * HD;

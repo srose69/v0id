@@ -19,10 +19,15 @@ class Session:
         self.cached = []
 
     def run(self, ids, want_logits=True):
+        """Process ids after the cached tokens (in chunks if longer than one forward call)."""
+        ids = np.asarray(ids, np.int32)
         if len(self.cached) + len(ids) > self.capacity:
             raise ContextFull(f'context of {self.capacity} tokens is full')
-        out = self._forward(np.asarray(ids, np.int32), len(self.cached), want_logits)
-        self.cached.extend(int(i) for i in ids)
+        out = np.empty(0, np.float32)
+        for start in range(0, len(ids), self.chunk):
+            part = ids[start:start + self.chunk]
+            out = self._forward(part, len(self.cached), want_logits and start + self.chunk >= len(ids))
+            self.cached.extend(int(i) for i in part)
         return out
 
     def prefill(self, prompt):

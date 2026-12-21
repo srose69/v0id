@@ -1,0 +1,18 @@
+# Wide mixture-of-experts: 16 experts with top-2 routing and a shared expert in every other layer, mHC residual
+# streams, YaRN so a model trained at 2k runs at 4k. Compute per token is that of a much smaller dense model.
+arch: v0id
+name: v0id-moe-wide
+vocab_size: 16384
+context_len: 4096
+dim: 384
+embedding_dim: 96
+ple_dim: 128
+rope: {type: yarn, factor: 2.0}
+residual: {type: mhc, streams: 4, sinkhorn_iters: 20}
+layers:
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 1024}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 1024, kv_from: 0}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 4096, kv_from: 2}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 1024}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: moe, hidden: 512, experts: 16, top_k: 2}}

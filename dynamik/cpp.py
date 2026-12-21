@@ -49,6 +49,9 @@ class Gen:
         self.owner_idx = {i: j for j, i in enumerate(self.owners)}
         self.ple = cfg.ple_layers
         self.ple_slot = {l: s for s, l in enumerate(self.ple)}
+        self.mode = [cfg.keep_mode(i) for i in range(len(layers))]          # None | 'skip' | 'attn'
+        self.every = [cfg.schedule(i)[0] for i in range(len(layers))]
+        self.offset = [cfg.schedule(i)[1] for i in range(len(layers))]
         for name, value in (('dim', cfg.dim), ('embedding_dim', cfg.embedding_dim), ('ple_dim', cfg.ple_dim or 16)):
             if value % 16:
                 raise ValueError(f'the C++ backend needs {name} to be a multiple of 16, got {value}')
@@ -60,6 +63,37 @@ class Gen:
                         raise ValueError(f'the C++ backend needs {name} to be a multiple of 16 (head_dim: 8)')
             if layer.ffn.hidden % 16:
                 raise ValueError('the C++ backend needs ffn hidden to be a multiple of 16')
+
+    # -------------------------------------------------------------- token schedules
+    def kv_source(self, i):
+        """(owner index, every, offset, slots) of the K/V cache layer i reads: positions p % every == offset
+        are stored at slot (p - offset) / every."""
+        a = self.c.layers[i].attn
+        src = i if a.kv_from is None else a.kv_from
+        return self.owner_idx[src], self.every[src], self.offset[src], self.c.context_len // self.every[src] + 1
+
+    def trim_last_row(self):
+        self.w('std::memmove(P.x, P.x + (size_t)(Tc - 1) * S * D, sizeof(float) * S * D);')
+        self.w('p0 += Tc - 1; prow0 += Tc - 1; Tc = 1;')
+
+    def sched_begin(self, i):
+        """Compact the live rows whose position is selected by layer i into P.x (the full state is parked in P.xk)."""
+        ev, off = self.every[i], self.offset[i]
+        self.w('{')
+        self.w(f'const int ev = {ev}, first = ({off} + ev - (p0 % ev)) % ev;')
+        self.w('const int nk = first < Tc ? (Tc - first + ev - 1) / ev : 0;')
+        self.w('if (nk > 0) {')
+        self.w('for (int j = 0; j < nk; ++j) std::memcpy(P.xk + (size_t)j * S * D, P.x + (size_t)(first + j * ev) * S * D, sizeof(float) * S * D);')
+        self.w('std::swap(P.x, P.xk);')
+        self.w('const int Tc_full = Tc, p0_full = p0, prow_full = prow0;')
+        self.w('Tc = nk; p0 += first; prow0 += first; pstep = ev;')
+
+    def sched_end(self):
+        self.w('std::swap(P.x, P.xk);')
+        self.w('for (int j = 0; j < Tc; ++j) std::memcpy(P.x + (size_t)(first + j * ev) * S * D, P.xk + (size_t)j * S * D, sizeof(float) * S * D);')
+        self.w('Tc = Tc_full; p0 = p0_full; prow0 = prow_full; pstep = 1;')
+        self.w('}')
+        self.w('}')
 
     # -------------------------------------------------------------- helpers
     def w(self, text=''):
@@ -160,7 +194,9 @@ class Gen:
         src = i if a.kv_from is None else a.kv_from
         o = self.owner_idx[src]
         H, KVH, HD = a.heads, a.kv_heads, a.head_dim
-        row0 = 'Tc - 1' if i == last_owner else '0'
+        trim_inside = i == last_owner and self.mode[i] is None
+        row0 = 'Tc - 1' if trim_inside else '0'
+        o, kev, koff, caps = self.kv_source(i)
         self.w('{')
         self.w(f'const int r0 = {row0}, Tq = Tc - r0;')
         self.prepare(f'{f}_ra', f'{f}_an')
@@ -177,22 +213,27 @@ class Gen:
             self.w(f'  const int t = it / {KVH}, g = it % {KVH};')
             self.w(f'  float kv[{HD}];')
             self.w(f'  std::memcpy(kv, Sh.k + (size_t)t * {KVH * HD} + g * {HD}, sizeof(kv));')
-            self.w(f'  rope_pairs<{HD}>(kv, c.cos + (size_t)(p0 + t) * {HD // 2}, c.sin + (size_t)(p0 + t) * {HD // 2});')
-            self.w(f'  std::memcpy(c.kc[{o}] + ((size_t)g * CAP + p0 + t) * {HD}, kv, sizeof(kv));')
-            self.w(f'  std::memcpy(c.vc[{o}] + ((size_t)g * CAP + p0 + t) * {HD}, Sh.v + (size_t)t * {KVH * HD} + g * {HD}, sizeof(kv));')
+            self.w(f'  const int pos = p0 + t * pstep, slot = (pos - {koff}) / {kev};')
+            self.w(f'  rope_pairs<{HD}>(kv, c.cos + (size_t)pos * {HD // 2}, c.sin + (size_t)pos * {HD // 2});')
+            self.w(f'  std::memcpy(c.kc[{o}] + ((size_t)g * {caps} + slot) * {HD}, kv, sizeof(kv));')
+            self.w(f'  std::memcpy(c.vc[{o}] + ((size_t)g * {caps} + slot) * {HD}, Sh.v + (size_t)t * {KVH * HD} + g * {HD}, sizeof(kv));')
             self.w('});')
             if i == last_owner:
                 self.w('if (!job.want) return;')
         self.w(f'static constexpr int kWin[{nw}] = {{{", ".join(map(str, a.windows))}}};')
         self.w(f'par.pfor(Tq * {H}, 1, [&](int it) {{')
-        self.w(f'  const int tq = it / {H}, hh = it % {H}, t = r0 + tq, qpos = p0 + t, g = hh / {H // KVH};')
+        self.w(f'  const int tq = it / {H}, hh = it % {H}, t = r0 + tq, qpos = p0 + t * pstep, g = hh / {H // KVH};')
         self.w(f'  float qv[{HD}], ow[{nw}][{HD}];')
         self.w(f'  std::memcpy(qv, Sh.q + (size_t)tq * {H * HD} + hh * {HD}, sizeof(qv));')
         self.w(f'  rope_pairs<{HD}>(qv, c.cos + (size_t)qpos * {HD // 2}, c.sin + (size_t)qpos * {HD // 2});')
         self.w(f'  for (int d = 0; d < {HD}; ++d) qv[d] *= {1.0 / (HD ** 0.5)!r}f;')
-        self.w(f'  const float* kc = c.kc[{o}] + (size_t)g * CAP * {HD};')
-        self.w(f'  const float* vc = c.vc[{o}] + (size_t)g * CAP * {HD};')
-        self.w(f'  for (int wi = 0; wi < {nw}; ++wi) attend<{HD}>(qv, kc, vc, std::max(0, qpos + 1 - kWin[wi]), qpos + 1, P.scores, ow[wi]);')
+        self.w(f'  const float* kc = c.kc[{o}] + (size_t)g * {caps} * {HD};')
+        self.w(f'  const float* vc = c.vc[{o}] + (size_t)g * {caps} * {HD};')
+        self.w(f'  const int ke = qpos >= {koff} ? (qpos - {koff}) / {kev} + 1 : 0;   // cached slots at or before this position')
+        self.w(f'  for (int wi = 0; wi < {nw}; ++wi) {{')
+        self.w(f'    const int low = qpos + 1 > kWin[wi] ? qpos + 1 - kWin[wi] : 0, ks = low <= {koff} ? 0 : (low - {koff} + {kev} - 1) / {kev};')
+        self.w(f'    attend<{HD}>(qv, kc, vc, ks, std::max(ks, ke), P.scores, ow[wi]);')
+        self.w('  }')
         if nw == 1:
             self.w(f'  std::memcpy(Sh.att + (size_t)tq * {H * HD} + hh * {HD}, ow[0], sizeof(qv));')
         else:
@@ -205,7 +246,7 @@ class Gen:
         self.w('});')
         self.w(f'pgemm<{self.fmt(f + "_wo")}, {H * HD}>(par, W.{f}_wo, D, Sh.att, {H * HD}, Tq, Sh.o, D);')
         self.merge(f'{f}_ra', 'r0', 'Tq', 'Sh.o')
-        if i == last_owner:
+        if trim_inside:
             self.w('p0 += r0; prow0 += r0; Tc = Tq;')
         self.w('}')
 
@@ -230,7 +271,7 @@ class Gen:
         self.w('{')
         self.w(f'pgemm<{self.fmt(f + "_pg")}, D>(par, W.{f}_pg, PD, P.x, D, Tc * S, Sh.pg, PD);')
         self.w('for (int r = 0; r < Tc * S; ++r) {')
-        self.w(f'  const float* pl = P.ple_in + ((size_t)(prow0 + r / S) * NPL + {slot}) * PD;')
+        self.w(f'  const float* pl = P.ple_in + ((size_t)(prow0 + (r / S) * pstep) * NPL + {slot}) * PD;')
         self.w('  for (int j = 0; j < PD; j += 8)')
         self.w('    _mm256_storeu_ps(P.g2 + (size_t)r * PD + j, _mm256_mul_ps(gelu256(_mm256_loadu_ps(Sh.pg + (size_t)r * PD + j)), _mm256_loadu_ps(pl + j)));')
         self.w('}')
@@ -238,6 +279,41 @@ class Gen:
         self.w(f'rmsnorm_rows<D>(Sh.po, W.{f}_pn, Tc * S, EPS, P.x2);')
         self.w('for (size_t i = 0; i < (size_t)Tc * S * D; i += 8) _mm256_storeu_ps(P.x + i, _mm256_add_ps(_mm256_loadu_ps(P.x + i), _mm256_loadu_ps(P.x2 + i)));')
         self.w('}')
+
+    def loop_open(self, n):
+        self.w(f'for (int loop = 0; loop < {n}; ++loop) {{')
+
+    def loop_close(self):
+        self.w('}')
+
+    def emit_layer(self, i, layer, last_owner):
+        w, mode = self.w, self.mode[i]
+        if layer.type == 'block':
+            if mode == 'attn':
+                self.sched_begin(i)
+                self.attention(i, layer, last_owner)
+                self.sched_end()
+                if i == last_owner:
+                    self.trim_last_row()      # no later layer owns K/V: only the last token continues
+                self.ffn(i, layer)
+                self.ple_read(i)
+                return
+            if mode == 'skip':
+                self.sched_begin(i)
+            self.attention(i, layer, last_owner)
+            self.ffn(i, layer)
+            self.ple_read(i)
+        else:
+            if mode == 'skip':
+                self.sched_begin(i)
+            self.loop_open(layer.loops)
+            self.ffn(i, layer)
+            self.ple_read(i)
+            self.loop_close()
+        if mode == 'skip':
+            self.sched_end()
+            if i == last_owner:
+                self.trim_last_row()
 
     # -------------------------------------------------------------- whole translation unit
     def generate(self):
@@ -277,7 +353,7 @@ class Gen:
         w(f'  float *q, *k, *v, *att, *o, *hidden, *pg, *po, *pproj;')
         w('};')
         w('struct Priv {')
-        w('  float *x, *x2, *li, *h, *pre, *post, *res, *scr, *emb, *orig, *ple_in, *g2, *row, *scores, *y;')
+        w('  float *x, *xk, *x2, *li, *h, *pre, *post, *res, *scr, *emb, *orig, *ple_in, *g2, *row, *scores, *y;')
         for i in range(len(layers)):
             _, _, _, ne, topk = self.ffn_info(i)
             w(f'  FfnLists<{ne}, {topk}> lists{i};')
@@ -296,8 +372,8 @@ class Gen:
         w('  Shared& Sh = c.sh;')
         w('  const Weights& W = c.w;')
         w('  const int T = job.T;')
-        w('  int Tc = T, p0 = job.pos0, prow0 = 0;   // live rows, position of the first live row, its row in ple_in')
-        w('  (void)p0; (void)prow0;')
+        w('  int Tc = T, p0 = job.pos0, prow0 = 0, pstep = 1;   // live rows, position of the first live row, its row in ple_in, row stride')
+        w('  (void)p0; (void)prow0; (void)pstep;')
         w(f'  for (int t = 0; t < T; ++t) gather_row(W.embed, job.ids[t], P.emb + (size_t)t * EDIM, EDIM);')
         w(f'  gemm_rows<{self.fmt("embproj")}, EDIM>(W.embproj, 0, D, P.emb, EDIM, T, P.orig, D);')
         w('  for (int t = 0; t < T; ++t) for (int s = 0; s < S; ++s) std::memcpy(P.x + ((size_t)t * S + s) * D, P.orig + (size_t)t * D, sizeof(float) * D);')
@@ -320,15 +396,7 @@ class Gen:
             w('  p0 += Tc - 1; prow0 += Tc - 1; Tc = 1;')
         for i, layer in enumerate(layers):
             w(f'  // ---- layer {i}: {layer.type}')
-            if layer.type == 'block':
-                self.attention(i, layer, last_owner)
-                self.ffn(i, layer)
-                self.ple_read(i)
-            else:
-                w(f'  for (int loop = 0; loop < {layer.loops}; ++loop) {{')
-                self.ffn(i, layer)
-                self.ple_read(i)
-                w('  }')
+            self.emit_layer(i, layer, last_owner)
         w('  // ---- head')
         if self.mhc:
             w('  {')
@@ -369,8 +437,9 @@ class Gen:
             w(f'  c->sin = reinterpret_cast<const float*>(base + {e["sin"]["off"]});')
         for j, i in enumerate(self.owners):
             a = layers[i].attn
-            w(f'  c->kc[{j}] = alloc_array<float>((size_t){a.kv_heads} * CAP * {a.head_dim});')
-            w(f'  c->vc[{j}] = alloc_array<float>((size_t){a.kv_heads} * CAP * {a.head_dim});')
+            slots = self.c.context_len // self.every[i] + 1
+            w(f'  c->kc[{j}] = alloc_array<float>((size_t){a.kv_heads} * {slots} * {a.head_dim});')
+            w(f'  c->vc[{j}] = alloc_array<float>((size_t){a.kv_heads} * {slots} * {a.head_dim});')
         sh = 'c->sh'
         w(f'  {sh}.q = alloc_array<float>((size_t)kMaxT * {hq}); {sh}.att = alloc_array<float>((size_t)kMaxT * {hq});')
         w(f'  {sh}.k = alloc_array<float>((size_t)kMaxT * {hkv}); {sh}.v = alloc_array<float>((size_t)kMaxT * {hkv});')
@@ -380,7 +449,7 @@ class Gen:
         w(f'  {sh}.pproj = alloc_array<float>((size_t)kMaxT * NPL * PD);')
         w('  for (int t = 0; t < threads; ++t) {')
         w('    Priv* p = new Priv();')
-        for name, size in (('x', 'kMaxT * S * D'), ('x2', 'kMaxT * S * D'), ('li', 'kMaxT * D'), ('h', 'kMaxT * D'),
+        for name, size in (('x', 'kMaxT * S * D'), ('xk', 'kMaxT * S * D'), ('x2', 'kMaxT * S * D'), ('li', 'kMaxT * D'), ('h', 'kMaxT * D'),
                            ('pre', 'kMaxT * S'), ('post', 'kMaxT * S'), ('res', 'kMaxT * S * S'),
                            ('scr', f'kMaxT * {scr}'), ('emb', 'kMaxT * EDIM'), ('orig', 'kMaxT * D'),
                            ('ple_in', 'kMaxT * NPL * PD'), ('g2', 'kMaxT * S * PD'), ('row', 'NPL * PD'),
@@ -390,10 +459,12 @@ class Gen:
         w('  }')
         w('  return c;')
         w('}')
-        w('void v0id_forward(void* ctx, const int32_t* ids, int T, int pos0, int want, float* logits) {')
+        w('int v0id_forward(void* ctx, const int32_t* ids, int T, int pos0, int want, float* logits) {')
         w('  Ctx* c = static_cast<Ctx*>(ctx);')
+        w('  if (T < 1 || T > (int)kMaxT || pos0 < 0 || pos0 + T > CAP) return 1;   // out of range: nothing is touched')
         w('  Job job{c, ids, T, pos0, want, logits};')
         w('  c->pool.run([](void* a, int tid) { forward_thread(*static_cast<Job*>(a), tid); }, &job);')
+        w('  return 0;')
         w('}')
         w('void v0id_destroy(void* ctx) { delete static_cast<Ctx*>(ctx); }')
         w('}')
@@ -401,8 +472,11 @@ class Gen:
 
 
 class CppSession(Session):
+    abi = 'cpu'
+
     def __init__(self, cfg, layout, lib_path, threads):
         super().__init__()
+        self.lib_path = lib_path
         self.capacity = cfg.context_len
         self.chunk = 128
         self.layout, self.vocab = layout, cfg.vocab_size
@@ -410,6 +484,7 @@ class CppSession(Session):
         self.lib.v0id_create.restype = ctypes.c_void_p
         self.lib.v0id_create.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.v0id_forward.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        self.lib.v0id_forward.restype = ctypes.c_int
         self.lib.v0id_destroy.argtypes = [ctypes.c_void_p]
         self.blob = layout.data
         self.ctx = self.lib.v0id_create(self.blob.ctypes.data, threads)
@@ -418,7 +493,8 @@ class CppSession(Session):
 
     def _forward(self, ids, pos0, want_logits):
         ids = np.ascontiguousarray(ids, np.int32)
-        self.lib.v0id_forward(self.ctx, ids.ctypes.data, len(ids), pos0, int(want_logits), self.logits.ctypes.data)
+        if self.lib.v0id_forward(self.ctx, ids.ctypes.data, len(ids), pos0, int(want_logits), self.logits.ctypes.data):
+            raise ValueError('v0id_forward: token count or positions out of range')
         return self.logits.copy() if want_logits else np.empty(0, np.float32)
 
     def __del__(self):

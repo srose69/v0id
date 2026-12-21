@@ -17,7 +17,17 @@ from models import build_model, config_from_dict, config_to_dict
 from training import data as D
 from .conftest import CUDA, ROOT, small_config
 
-BACKENDS = ['cpp', pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA'))]
+def _zig_available():
+    try:
+        from dynamik.zig import zig_command
+        zig_command()
+        return True
+    except Exception:
+        return False
+
+
+BACKENDS = ['cpp', pytest.param('zig', marks=pytest.mark.skipif(not _zig_available(), reason='needs zig (pip install ziglang)')),
+            pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA'))]
 
 
 def variant(name):
@@ -34,6 +44,22 @@ def variant(name):
         data['layers'] = [data['layers'][2], dict(data['layers'][2], loops=1, ffn=data['layers'][0]['ffn'])]
     elif name == 'default-rope':
         data['rope'] = {'type': 'default'}
+    elif name.startswith('keep'):
+        attn = lambda **kw: dict({'heads': 2, 'kv_heads': 1, 'head_dim': 32, 'window': 8}, **kw)
+        mode = 'attn' if name == 'keep-attn' else 'skip'
+        dense = {'kind': 'swimglu', 'hidden': 32}
+        if name == 'keep-mixed':
+            layers = [
+                {'type': 'block', 'attn': attn(window=[4, 16]), 'ffn': data['layers'][0]['ffn'], 'keep': {'every': 2, 'offset': 1, 'mode': 'attn'}},
+                {'type': 'block', 'attn': attn(), 'ffn': dense},                            # the last K/V owner is unscheduled
+                {'type': 'block', 'attn': attn(kv_from=0), 'ffn': dense, 'keep': {'every': 3, 'offset': 2, 'mode': 'skip'}}]
+        else:
+            layers = [
+                {'type': 'block', 'attn': attn(window=[4, 16]), 'ffn': data['layers'][0]['ffn'], 'keep': {'every': 3, 'offset': 0, 'mode': mode}},
+                {'type': 'block', 'attn': attn(), 'ffn': dense, 'keep': {'every': 3, 'offset': 1, 'mode': mode}},   # last owner, scheduled
+                {'type': 'block', 'attn': attn(kv_from=0), 'ffn': dense, 'keep': {'every': 2, 'offset': 0, 'mode': mode}},
+                {'type': 'recurrent', 'ffn': dense, 'loops': 2, 'keep': {'every': 2, 'offset': 1, 'mode': 'skip'}}]
+        data['layers'] = layers
     elif name == 'three-timescales':
         data['layers'][0]['attn']['window'] = [2, 6, 40]
         data['layers'][1]['attn']['window'] = [3, 9]
@@ -65,7 +91,7 @@ def make_bundle(tmp_path, tok, data, dtype='auto', threads=3, backend='cpp'):
 
 @pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize('name', ['default', 'gate-no-ple', 'plain-recurrent-first', 'attention-free',
-                                  'default-rope', 'three-timescales'])
+                                  'default-rope', 'three-timescales', 'keep-skip', 'keep-attn', 'keep-mixed'])
 def test_generated_kernels_match_torch(tmp_path, tok, name, backend):
     model, session, _ = make_bundle(tmp_path, tok, variant(name), backend=backend)
     sequence = torch.randint(7, tok.get_vocab_size(), (1, 41), generator=torch.Generator().manual_seed(1))
@@ -165,3 +191,37 @@ def test_runtime_does_not_import_torch():
             'assert "torch" not in sys.modules and "numba" not in sys.modules, sorted(m for m in sys.modules if m in ("torch","numba"))')
     done = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, cwd=ROOT)
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize('backend', [BACKENDS[0], BACKENDS[1]])
+def test_exported_library_runs_without_python_modules(tmp_path, tok, backend):
+    """--export writes libv0id.so + weights.bin + v0id.h; bare ctypes (no v0id code) reproduces the logits."""
+    import ctypes
+    from dynamik.export import export_runtime
+    _, session, meta = make_bundle(tmp_path, tok, variant('default'), backend=backend if isinstance(backend, str) else backend.values[0])
+    ids = np.array(torch.randint(7, 250, (9,)).tolist(), np.int32)
+    expected = session.run(ids.tolist())
+    cfg = config_from_dict(load_bundle(tmp_path / 'm.srs')[1])
+    export_runtime(session, cfg, meta, tok.to_str(), tmp_path / 'out', 'cpu')
+    header = (tmp_path / 'out' / 'v0id.h').read_text()
+    assert 'v0id_create' in header and f'V0ID_VOCAB {tok.get_vocab_size()}' in header and 'V0ID_CONTEXT_LEN 64' in header
+    lib = ctypes.CDLL(str(tmp_path / 'out' / 'libv0id.so'))
+    lib.v0id_create.restype = ctypes.c_void_p
+    weights = np.fromfile(tmp_path / 'out' / 'weights.bin', np.uint8)
+    ctx = ctypes.c_void_p(lib.v0id_create(weights.ctypes.data_as(ctypes.c_void_p), 2))
+    logits = np.zeros(tok.get_vocab_size(), np.float32)
+    lib.v0id_forward(ctx, ids.ctypes.data_as(ctypes.c_void_p), len(ids), 0, 1, logits.ctypes.data_as(ctypes.c_void_p))
+    np.testing.assert_allclose(logits, expected, atol=1e-6)
+    lib.v0id_destroy(ctx)
+
+
+@pytest.mark.parametrize('backend', [BACKENDS[0], BACKENDS[1]])
+def test_forward_rejects_out_of_range_calls_instead_of_corrupting_memory(tmp_path, tok, backend):
+    model, session, _ = make_bundle(tmp_path, tok, variant('default'), backend=backend if isinstance(backend, str) else backend.values[0])
+    long_prompt = torch.randint(7, 250, (60,)).tolist()
+    ids = np.array(long_prompt, np.int32)
+    assert session.lib.v0id_forward(session.ctx, ids.ctypes.data, 0, 0, 1, session.logits.ctypes.data) == 1       # no tokens
+    assert session.lib.v0id_forward(session.ctx, ids.ctypes.data, 200, 0, 1, session.logits.ctypes.data) == 1     # > per-call limit
+    assert session.lib.v0id_forward(session.ctx, ids.ctypes.data, 60, 10, 1, session.logits.ctypes.data) == 1     # beyond context_len 64
+    with torch.no_grad():                      # and run() splits long inputs by itself
+        np.testing.assert_allclose(session.run(long_prompt), model(torch.tensor([long_prompt]))[0, -1].numpy(), atol=3e-5)

@@ -4,6 +4,7 @@
   chat.py MODEL.srs                      interactive (chat for SFT models, raw text for PT)
   chat.py MODEL.srs --message "hi"       one reply            --messages-file chat.json
   chat.py MODEL.srs --prompt "text"      raw continuation     --bench   speed   --info   model
+  chat.py MODEL.srs --export DIR         libv0id.so + weights.bin + v0id.h: embed in any language
 
 The bundle's config.json is turned into kernels specialized for that model by dynamik/<backend>.py
 (layers unrolled, sizes baked in), compiled once and cached in .v0id_kernels/ next to the bundle.
@@ -130,6 +131,7 @@ def main():
     what.add_argument('--prompt', help='raw text continuation')
     what.add_argument('--bench', action='store_true')
     what.add_argument('--info', action='store_true')
+    what.add_argument('--export', metavar='DIR', help='write libv0id.so + weights.bin + v0id.h + config for embedding')
     parser.add_argument('--backend', choices=BACKENDS, default='cpp')
     parser.add_argument('--threads', type=int, help='CPU threads (default: min(cores, 8))')
     parser.add_argument('--rebuild', action='store_true', help='regenerate and recompile the kernels')
@@ -159,6 +161,10 @@ def main():
     if args.stats or args.bench:
         print(f'[{args.backend}: load {t_load:.2f}s | kernels {t_build:.2f}s | {meta["name"]} {meta["dtype"]} '
               f'stage={meta["stage"]} step={meta["step"]} context={cfg.context_len}]', file=sys.stderr)
+    if args.export:
+        from dynamik.export import export_runtime
+        print(export_runtime(session, cfg, meta, tokenizer_json, args.export, args.backend))
+        return
     chat = meta['stage'] == 'sft'
     context_cap = min(meta.get('context_cap') or 384, cfg.context_len // 2)
     reply_cap = meta.get('reply_cap') or 256

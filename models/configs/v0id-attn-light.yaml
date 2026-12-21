@@ -1,0 +1,20 @@
+# Attention in only two of eight layers (the LoomFormer "attn_layers" idea): the layers between are
+# FFN-only recurrent layers with a single loop, so there are two KV caches in the whole model.
+arch: v0id
+name: v0id-attn-light
+vocab_size: 16384
+context_len: 4096
+dim: 320
+embedding_dim: 64
+ple_dim: 64
+rope: {type: default}
+residual: {type: mhc, streams: 2, sinkhorn_iters: 12}
+layers:
+  - {type: block, attn: {heads: 5, kv_heads: 1, head_dim: 64, window: [256, 4096]}, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: moe, hidden: 320, experts: 8, top_k: 2}}
+  - {type: block, attn: {heads: 5, kv_heads: 1, head_dim: 64, window: 1024}, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 640}}
+  - {type: recurrent, ffn: {kind: moe, hidden: 320, experts: 8, top_k: 2, shared: true}}

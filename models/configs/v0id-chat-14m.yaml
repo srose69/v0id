@@ -1,0 +1,18 @@
+# ~14M parameters: a conversational model. GTrXL gate residual, per-layer embeddings, K/V shared in pairs
+# (3 KV caches for 6 layers), two attention spans: short windows low, a longer one on top.
+arch: v0id
+name: v0id-chat-14m
+vocab_size: 16384
+context_len: 1024
+dim: 256
+embedding_dim: 64
+ple_dim: 64
+rope: {type: default}
+residual: {type: gate}
+layers:
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 128}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 128, kv_from: 0}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 256}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 256, kv_from: 2}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 1024}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 1024, kv_from: 4}, ffn: {kind: swimglu, hidden: 512}}

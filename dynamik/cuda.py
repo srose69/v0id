@@ -81,6 +81,28 @@ class CudaGen(Gen):
         init.append(f'  w.l{i}_bits = reinterpret_cast<const uint8_t* const*>(to_device(hb, sizeof(hb)));')
         init.append('}')
 
+    # ---------------------------------------------------------------- token schedules, loops (host side)
+    def trim_last_row(self):
+        self.w('copy(st, c.x, c.x + (size_t)(Tc - 1) * S * D, (size_t)S * D);')
+        self.w('p0 += Tc - 1; prow0 += Tc - 1; Tc = 1;')
+
+    def sched_begin(self, i):
+        self.w('{')
+        self.w(f'const int ev = {self.every[i]}, first = ({self.offset[i]} + ev - (p0 % ev)) % ev;')
+        self.w('const int nk = first < Tc ? (Tc - first + ev - 1) / ev : 0;')
+        self.w('if (nk > 0) {')
+        self.w('gather_rows_k<<<nk, 128, 0, st>>>(c.xk, c.x, first, ev, (size_t)S * D);')
+        self.w('std::swap(c.x, c.xk);')
+        self.w('const int Tc_full = Tc, p0_full = p0, prow_full = prow0;')
+        self.w('Tc = nk; p0 += first; prow0 += first; pstep = ev;')
+
+    def sched_end(self):
+        self.w('std::swap(c.x, c.xk);')
+        self.w('scatter_rows_k<<<Tc, 128, 0, st>>>(c.x, c.xk, first, ev, (size_t)S * D);')
+        self.w('Tc = Tc_full; p0 = p0_full; prow0 = prow_full; pstep = 1;')
+        self.w('}')
+        self.w('}')
+
     # ---------------------------------------------------------------- host code per sublayer
     def prepare(self, tag, norm):
         if self.mhc:
@@ -109,11 +131,11 @@ class CudaGen(Gen):
         a = layer.attn
         f = f'l{i}'
         nw = len(a.windows)
-        src = i if a.kv_from is None else a.kv_from
-        o = self.owner_idx[src]
         H, KVH, HD = a.heads, a.kv_heads, a.head_dim
         owns = a.kv_from is None
-        row0 = 'Tc - 1' if i == last_owner else '0'
+        trim_inside = i == last_owner and self.mode[i] is None
+        row0 = 'Tc - 1' if trim_inside else '0'
+        o, kev, koff, caps = self.kv_source(i)
         maxwin = min(max(a.windows), self.c.context_len)
         self.w('{')
         self.w(f'const int r0 = {row0}, Tq = Tc - r0;')
@@ -122,15 +144,15 @@ class CudaGen(Gen):
         if owns:
             self.w(f'gemm<{self.fmt(f + "_wk")}, D>(st, W.{f}_wk, {KVH * HD}, c.h, D, Tc, c.k, {KVH * HD});')
             self.w(f'gemm<{self.fmt(f + "_wv")}, D>(st, W.{f}_wv, {KVH * HD}, c.h, D, Tc, c.v, {KVH * HD});')
-            self.w(f'rope_kv_k<{HD}><<<Tc * {KVH}, 64, 0, st>>>(c.k, c.v, {KVH}, c.kc[{o}], c.vc[{o}], c.cos, c.sin, p0, CAP);')
+            self.w(f'rope_kv_k<{HD}><<<Tc * {KVH}, 64, 0, st>>>(c.k, c.v, {KVH}, c.kc[{o}], c.vc[{o}], c.cos, c.sin, p0, pstep, {kev}, {koff}, {caps});')
             if i == last_owner:
                 self.w('if (!want) { CUDA_CHECK(cudaStreamSynchronize(st)); return; }')
         gate = f'W.{f}_gw, W.{f}_gb' if nw > 1 else 'Mat<F32>{nullptr}, nullptr'
         self.w(f'attn_k<{HD}, {H}, {KVH}, D, {nw}><<<Tq * {H}, 256, {maxwin} * sizeof(float), st>>>(c.q, c.kc[{o}], c.vc[{o}], '
-               f'c.cos, c.sin, c.win{i}, {gate}, c.h, r0, p0, CAP, c.att);')
+               f'c.cos, c.sin, c.win{i}, {gate}, c.h, r0, p0, pstep, {kev}, {koff}, {caps}, c.att);')
         self.w(f'gemm<{self.fmt(f + "_wo")}, {H * HD}>(st, W.{f}_wo, D, c.att, {H * HD}, Tq, c.o, D);')
         self.merge(f'{f}_ra', 'r0', 'Tq', 'c.o')
-        if i == last_owner:
+        if trim_inside:
             self.w('p0 += r0; prow0 += r0; Tc = Tq;')
         self.w('}')
 
@@ -157,7 +179,7 @@ class CudaGen(Gen):
         f, slot = f'l{i}', self.ple_slot[i]
         self.w('{')
         self.w(f'gemm<{self.fmt(f + "_pg")}, D>(st, W.{f}_pg, PD, c.x, D, Tc * S, c.pg, PD);')
-        self.w(f'gelu_mul_k<PD><<<Tc * S, 128, 0, st>>>(c.pg, c.ple_in, S, NPL, {slot}, prow0, c.g2);')
+        self.w(f'gelu_mul_k<PD><<<Tc * S, 128, 0, st>>>(c.pg, c.ple_in, S, NPL, {slot}, prow0, pstep, c.g2);')
         self.w(f'gemm<{self.fmt(f + "_po")}, PD>(st, W.{f}_po, D, c.g2, PD, Tc * S, c.po, D);')
         self.w(f'rmsnorm<D>(st, c.po, W.{f}_pn, Tc * S, EPS, c.x2);')
         self.w('add(st, c.x, c.x2, (size_t)Tc * S * D);')
@@ -200,7 +222,7 @@ class CudaGen(Gen):
         w('}')
         w('struct Ctx {')
         w('  cudaStream_t st; uint8_t* blob; Weights w; int32_t* ids; int *sel; float *wgt;')
-        w('  float *x, *x2, *li, *h, *pre, *post, *res, *scr, *emb, *orig, *q, *k, *v, *att, *o, *hidden, *pg, *g2, *po;')
+        w('  float *x, *xk, *x2, *li, *h, *pre, *post, *res, *scr, *emb, *orig, *q, *k, *v, *att, *o, *hidden, *pg, *g2, *po;')
         w('  float *pproj, *plookup, *ple_in, *y, *logits, *cos, *sin; float *kc[NO], *vc[NO];')
         for i, layer in enumerate(layers):
             if layer.attn:
@@ -209,8 +231,8 @@ class CudaGen(Gen):
         w('void run(Ctx& c, int T, int pos0, int want) {')
         w('  cudaStream_t st = c.st;')
         w('  const Weights& W = c.w;')
-        w('  int Tc = T, p0 = pos0, prow0 = 0;')
-        w('  (void)p0; (void)prow0;')
+        w('  int Tc = T, p0 = pos0, prow0 = 0, pstep = 1;')
+        w('  (void)p0; (void)prow0; (void)pstep;')
         w(f'  gather_k<{self.fmt("embed")}><<<T, 128, 0, st>>>(W.embed, c.ids, EDIM, c.emb);')
         w(f'  gemm<{self.fmt("embproj")}, EDIM>(st, W.embproj, D, c.emb, EDIM, T, c.orig, D);')
         w('  init_state_k<<<T, 128, 0, st>>>(c.orig, S, D, c.x);')
@@ -224,15 +246,7 @@ class CudaGen(Gen):
             w('  p0 += Tc - 1; prow0 += Tc - 1; Tc = 1;')
         for i, layer in enumerate(layers):
             w(f'  // ---- layer {i}: {layer.type}')
-            if layer.type == 'block':
-                self.attention(i, layer, last_owner)
-                self.ffn(i, layer)
-                self.ple_read(i)
-            else:
-                w(f'  for (int loop = 0; loop < {layer.loops}; ++loop) {{')
-                self.ffn(i, layer)
-                self.ple_read(i)
-                w('  }')
+            self.emit_layer(i, layer, last_owner)
         mhc = int(self.mhc)
         hc = 'W.hc_w, W.hc_a, W.hc_b' if self.mhc else 'Mat<F32>{nullptr}, nullptr, nullptr'
         w(f'  head_k<S, D, EDIM, {mhc}><<<1, 256, 0, st>>>(c.x, {hc}, W.final_norm, W.dense, W.dense_b, W.ln_w, W.ln_b, EPS, c.y);')
@@ -251,12 +265,13 @@ class CudaGen(Gen):
             w(f'  c->cos = reinterpret_cast<float*>(c->blob + {e["cos"]["off"]}); c->sin = reinterpret_cast<float*>(c->blob + {e["sin"]["off"]});')
         for j, i in enumerate(self.owners):
             a = layers[i].attn
-            w(f'  c->kc[{j}] = dev((size_t){a.kv_heads} * CAP * {a.head_dim}); c->vc[{j}] = dev((size_t){a.kv_heads} * CAP * {a.head_dim});')
+            slots = self.c.context_len // self.every[i] + 1
+            w(f'  c->kc[{j}] = dev((size_t){a.kv_heads} * {slots} * {a.head_dim}); c->vc[{j}] = dev((size_t){a.kv_heads} * {slots} * {a.head_dim});')
         for i, layer in enumerate(layers):
             if layer.attn:
                 ws = ', '.join(map(str, layer.attn.windows))
                 w(f'  {{ int hw[] = {{{ws}}}; c->win{i} = const_cast<int*>(to_device(hw, sizeof(hw))); }}')
-        sizes = {'x': f'kMaxT * {sd}', 'x2': f'kMaxT * {sd}', 'li': f'kMaxT * D', 'h': 'kMaxT * D', 'pre': f'kMaxT * S',
+        sizes = {'x': f'kMaxT * {sd}', 'xk': f'kMaxT * {sd}', 'x2': f'kMaxT * {sd}', 'li': f'kMaxT * D', 'h': 'kMaxT * D', 'pre': f'kMaxT * S',
                  'post': 'kMaxT * S', 'res': 'kMaxT * S * S', 'scr': 'kMaxT * D', 'emb': 'kMaxT * EDIM', 'orig': 'kMaxT * D',
                  'q': f'kMaxT * {hq}', 'att': f'kMaxT * {hq}', 'k': f'kMaxT * {hkv}', 'v': f'kMaxT * {hkv}', 'o': 'kMaxT * D',
                  'hidden': f'(size_t){ne_max} * kMaxT * {h_max}', 'pg': 'kMaxT * S * PD', 'g2': 'kMaxT * S * PD',
@@ -268,34 +283,41 @@ class CudaGen(Gen):
         w(f'  CUDA_CHECK(cudaMalloc(&c->sel, (size_t)kMaxT * {ne_max} * sizeof(int))); CUDA_CHECK(cudaMalloc(&c->wgt, (size_t)kMaxT * {ne_max} * sizeof(float)));')
         w('  return c;')
         w('}')
-        w('void v0id_forward(void* ctx, const int32_t* ids, int T, int pos0, int want, float* logits) {')
+        w('int v0id_forward(void* ctx, const int32_t* ids, int T, int pos0, int want, float* logits) {')
         w('  Ctx& c = *static_cast<Ctx*>(ctx);')
+        w('  if (T < 1 || T > kMaxT || pos0 < 0 || pos0 + T > CAP) return 1;   // out of range: nothing is touched')
         w('  CUDA_CHECK(cudaMemcpyAsync(c.ids, ids, T * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));')
         w('  run(c, T, pos0, want);')
         w('  if (want) CUDA_CHECK(cudaMemcpyAsync(logits, c.logits, V * sizeof(float), cudaMemcpyDeviceToHost, c.st));')
         w('  CUDA_CHECK(cudaStreamSynchronize(c.st));')
         w('  CUDA_CHECK(cudaGetLastError());')
+        w('  return 0;')
         w('}')
         w('}')
         return '\n'.join(self.lines) + '\n'
 
 
 class CudaSession(Session):
+    abi = 'cuda'
+
     def __init__(self, cfg, layout, lib_path, device):
         super().__init__()
+        self.lib_path = lib_path
         self.capacity, self.chunk = cfg.context_len, 128
         self.layout, self.vocab = layout, cfg.vocab_size
         self.lib = ctypes.CDLL(lib_path)
         self.lib.v0id_create.restype = ctypes.c_void_p
         self.lib.v0id_create.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         self.lib.v0id_forward.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        self.lib.v0id_forward.restype = ctypes.c_int
         self.blob = layout.data
         self.ctx = self.lib.v0id_create(self.blob.ctypes.data, self.blob.nbytes, device)
         self.logits = np.zeros(self.vocab, np.float32)
 
     def _forward(self, ids, pos0, want_logits):
         ids = np.ascontiguousarray(ids, np.int32)
-        self.lib.v0id_forward(self.ctx, ids.ctypes.data, len(ids), pos0, int(want_logits), self.logits.ctypes.data)
+        if self.lib.v0id_forward(self.ctx, ids.ctypes.data, len(ids), pos0, int(want_logits), self.logits.ctypes.data):
+            raise ValueError('v0id_forward: token count or positions out of range')
         return self.logits.copy() if want_logits else np.empty(0, np.float32)
 
 

@@ -81,6 +81,8 @@ def test_qat_model_packs_losslessly_and_runs_on_cpu(tmp_path, tokenizer):
     with torch.no_grad():
         expected = model(ids.to(DEVICE))[0].float().cpu().numpy()
     np.testing.assert_allclose(runtime.run(ids[0].tolist()), expected[-1], atol=1e-5)
+    zig = dynamik.create('zig', config_from_dict(cfg), state, str(tmp_path / 'q.srs'), threads=3)
+    np.testing.assert_allclose(zig.run(ids[0].tolist()), expected[-1], atol=1e-5)    # Zig reads the packed codes too
     gpu = dynamik.create('cuda', config_from_dict(cfg), state, str(tmp_path / 'q.srs'), device=0)
     np.testing.assert_allclose(gpu.run(ids[0].tolist()), expected[-1], atol=1e-5)    # the same packed codes on the GPU
 

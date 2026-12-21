@@ -1,0 +1,19 @@
+# KV split three ways: layers 0, 1, 2 keep every third token with offsets 0, 1, 2 (mode skip: the other tokens bypass
+# the layer), so every token is written to exactly one of the three caches and each cache is a third of the
+# context. Layers 3-5 read one cache each and run on every token.
+arch: v0id
+name: v0id-kv-split-3
+vocab_size: 16384
+context_len: 4096
+dim: 256
+embedding_dim: 64
+ple_dim: 64
+rope: {type: default}
+residual: {type: mhc, streams: 2, sinkhorn_iters: 12}
+layers:
+  - {type: block, keep: {every: 3, offset: 0, mode: skip}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 3, offset: 1, mode: skip}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 3, offset: 2, mode: skip}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096, kv_from: 0}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096, kv_from: 1}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 4096, kv_from: 2}, ffn: {kind: swimglu, hidden: 512}}

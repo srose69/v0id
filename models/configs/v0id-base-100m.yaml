@@ -1,0 +1,23 @@
+# ~100M parameters: a general base model. Dense-FFN backbone with an MoE layer every third block, grouped
+# K/V sharing (every second block reuses its neighbour), YaRN for 8k from a 4k training length.
+arch: v0id
+name: v0id-base-100m
+vocab_size: 32768
+context_len: 8192
+dim: 512
+embedding_dim: 128
+ple_dim: 64
+rope: {type: yarn, factor: 2.0}
+residual: {type: mhc, streams: 4, sinkhorn_iters: 20}
+layers:
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: [256, 8192]}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 512, kv_from: 0}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 1024}, ffn: {kind: moe, hidden: 512, experts: 8, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 1024, kv_from: 2}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 2048, kv_from: 4}, ffn: {kind: moe, hidden: 512, experts: 8, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 4096}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 4096, kv_from: 6}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 8192}, ffn: {kind: moe, hidden: 512, experts: 8, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 8, kv_heads: 2, head_dim: 64, window: 8192, kv_from: 8}, ffn: {kind: swimglu, hidden: 1024}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 1024}, loops: 2}

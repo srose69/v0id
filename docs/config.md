@@ -53,6 +53,25 @@ The multiplier is applied to cos and sin, so attention logits scale by its squar
 | `ffn` | | |
 | `loops` | 1 | `recurrent` only, ≥ 1; the same weights, residual and PLE read every loop |
 | `ple` | true | read the per-layer embedding after the layer (ignored when `ple_dim` is null) |
+| `keep` | null | token schedule, see below; null = every token |
+
+### `keep`: which tokens a layer sees
+
+`keep: {every: N, offset: k, mode: skip | attn}` selects the tokens at positions `p` with `p % N == k` (positions
+count from the start of the sequence or prompt). Layers can use different offsets, so a token can be kept by one
+layer and not by another: `every: 3` with offsets 0, 1, 2 on three layers writes each token to exactly one of
+the three KV caches (KV memory ÷ 3). RoPE and windows keep using the true positions.
+
+| `mode` | unselected tokens | selected tokens | KV |
+|---|---|---|---|
+| `skip` (default) | bypass the whole layer unchanged: no attention, no FFN, no PLE read, no compute | the normal layer, attending only to selected earlier tokens (and themselves) | only selected tokens are written, `context_len / N` slots |
+| `attn` (block only) | skip the attention sublayer, still run the FFN and PLE read | attention, FFN, PLE | only selected tokens are written, `context_len / N` slots |
+
+`attn` is the sparse-KV schedule of [LoomFormer-Paraplex](https://github.com/srose69/Loomformer-Paraplex)
+(`attn_token_stride` with a `staggered` offset per layer). A `kv_from` layer has its own `keep` for its queries
+but reads the source layer's slots, so a selected query at a position the source did not keep attends to the
+source's earlier kept tokens only; a query with no visible key gets a zero attention output. A schedule changes
+what the network computes: train with it, do not switch it on for a dense checkpoint.
 
 ### `attn`
 
@@ -97,8 +116,21 @@ and uses them as exact 0/1.
 
 ## Shipped configs
 
-* `v0id-33m.yaml`: the 33M model: four layers (MoE, MoE + shared expert, dense with K/V from layer 1,
-  recurrent × 2), mHC with four streams, YaRN ×4 over a 2048 context.
-* `v0id-test.yaml`: ~0.3M parameters with every feature at toy size (a gated two-timescale layer, MoE
-  with a shared expert, K/V sharing, a recurrent layer, mHC with two streams, YaRN); the tests and smoke
-  runs load it.
+All in `models/configs/`; `tests/test_configs.py` builds every one and checks the generated runtimes against PyTorch on
+the smaller ones. `vocab_size` is replaced by the tokenizer's size when `train.py` builds the tokenizer.
+
+| config | params | what it is |
+|---|---|---|
+| `v0id-nano` | 1.2M | smallest useful model: plain residual, no PLE, shared K/V, a looped FFN for depth |
+| `v0id-chat-14m` | 14M | conversation: gate residual, PLE, K/V shared in pairs, three attention spans |
+| `v0id-33m` | 33M | the reference model: MoE + shared expert, mHC, YaRN, a recurrent tail |
+| `v0id-q4` | 19M | every matrix width a multiple of 64, made for `--optim adamwqat` |
+| `v0id-long-8k` | 19M | three gated timescales (64 / 512 / 8192) in the first layer, YaRN ×4 |
+| `v0id-kv-split-3` | 13M | `keep: every 3, offsets 0/1/2, skip`: each token in one of three KV caches |
+| `v0id-sparse-attn` | 14M | LoomFormer-style `keep: every 2, mode attn`, alternating offsets |
+| `v0id-loop-deep` | 13M | two attention layers around an MoE FFN applied 12 times |
+| `v0id-thin-deep` | 22M | 16 narrow blocks, K/V shared in pairs |
+| `v0id-attn-light` | 28M | attention in 2 of 8 layers, FFN-only recurrent layers between |
+| `v0id-base-100m` | 103M | general base model: MoE every third block, K/V sharing, YaRN to 8k |
+| `v0id-moe-wide` | 135M | 16 experts, top-2, shared experts, mHC, YaRN ×2 |
+| `v0id-test` | 0.17M | every feature at toy size; the tests and smoke runs load it |

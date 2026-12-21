@@ -62,3 +62,13 @@ def test_window_is_a_size_or_a_list_of_timescales():
         data['layers'][0]['attn']['window'] = bad
         with pytest.raises(ValueError, match='window'):
             config_from_dict(data)
+
+
+def test_keep_schedule_is_validated():
+    data = raw()
+    data['layers'][0]['keep'] = {'every': 3, 'offset': 2}
+    assert config_from_dict(data).schedule(0) == (3, 2) and config_from_dict(data).schedule(1) == (1, 0)
+    for keep in ({'every': 0}, {'every': 3, 'offset': 3}, {'every': 2, 'offset': -1}):
+        data['layers'][0]['keep'] = keep
+        with pytest.raises(ValueError, match='keep'):
+            config_from_dict(data)

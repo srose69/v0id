@@ -1,0 +1,16 @@
+# Depth without parameters: two attention layers (one with two timescales) around one FFN that is applied
+# twelve times with shared weights. Small file, many sequential steps; the best fit when memory, not
+# compute, is the limit.
+arch: v0id
+name: v0id-loop-deep
+vocab_size: 16384
+context_len: 2048
+dim: 256
+embedding_dim: 64
+ple_dim: 128
+rope: {type: default}
+residual: {type: mhc, streams: 4, sinkhorn_iters: 20}
+layers:
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [128, 2048]}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: recurrent, ffn: {kind: moe, hidden: 256, experts: 8, top_k: 2, shared: true}, loops: 12}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 512, kv_from: 0}, ffn: {kind: swimglu, hidden: 512}}

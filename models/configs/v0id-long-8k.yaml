@@ -1,0 +1,17 @@
+# Long context: the first layer reads three timescales (64 / 512 / 8192 tokens) through a learned gate, the
+# layers above work on a medium span and reuse its K/V. YaRN x4: train at 2k, run at 8k.
+arch: v0id
+name: v0id-long-8k
+vocab_size: 16384
+context_len: 8192
+dim: 256
+embedding_dim: 64
+ple_dim: 128
+rope: {type: yarn, factor: 4.0}
+residual: {type: mhc, streams: 2, sinkhorn_iters: 12}
+layers:
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [64, 512, 8192]}, ffn: {kind: moe, hidden: 256, experts: 8, top_k: 2, shared: true}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 1024, kv_from: 0}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: [128, 2048]}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 1024, kv_from: 2}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: recurrent, ffn: {kind: swimglu, hidden: 512}, loops: 2}

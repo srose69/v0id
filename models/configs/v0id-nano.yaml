@@ -1,0 +1,24 @@
+# ~1M parameters: the smallest useful chat/completion model. Plain residual, no per-layer embeddings,
+# K/V computed once and shared by the next block, a looped FFN at the end for depth without parameters.
+arch: v0id
+name: v0id-nano
+vocab_size: 8192
+context_len: 512
+dim: 128
+embedding_dim: 32
+ple_dim: null
+rope: {type: default}
+residual: {type: plain}
+layers:
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 32, window: 128}
+    ffn:  {kind: swimglu, hidden: 256}
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 32, window: 128, kv_from: 0}
+    ffn:  {kind: swimglu, hidden: 256}
+  - type: block
+    attn: {heads: 4, kv_heads: 2, head_dim: 32, window: 512}
+    ffn:  {kind: swimglu, hidden: 256}
+  - type: recurrent
+    ffn:  {kind: swimglu, hidden: 256}
+    loops: 3

@@ -34,6 +34,12 @@ flattened state. `gate` is `x + σ(Wx + b) ⊙ branch` (bias starts at −2), `p
   (key `p` visible to query `t` iff `0 ≤ t − p < wᵢ`); a gate `softmax(W_g x + b_g)` per head and token
   mixes their outputs. With `kv_from`, keys and values are the ones an earlier layer computed (RoPE
   already applied), so a stack can attend in many layers while storing K/V once.
+* *Token schedules* (`keep`): a layer with `every: N, offset: k` works on the positions `p % N == k`. In `skip`
+  mode the other tokens bypass the layer entirely, in `attn` mode they only skip its attention sublayer. The
+  layer's K/V cache holds only the selected tokens, in slot `(p - k) / N`, and every position-dependent part
+  (RoPE, the window, the slot range a query reads) is computed from true positions. Training gathers the
+  selected rows, runs the layer on them and scatters the result back; the runtimes do the same with a compact
+  copy of the live state, which also makes `skip` layers cheaper in compute, not only in KV memory.
 * *RoPE / YaRN* (arXiv:2309.00071): dimension `i` rotates `rᵢ` times over `original_max_len`; frequencies
   with `rᵢ > beta_fast` are kept, those with `rᵢ < beta_slow` are divided by `factor`, a linear ramp
   blends the rest, and cos/sin are scaled by `0.1 ln(factor) + 1` (so logits scale by its square). The
@@ -111,7 +117,7 @@ chat.py ──▶ dynamik/<backend>.py ──▶ generated source ──▶ comp
            layout.py (weight blob)   primitives/<backend>/ (hand-written kernels)
 ```
 
-`dynamik/layout.py` turns the bundle's tensors into one 64-byte-aligned blob and a table of entries
+Each backend keeps its hand-written code in `primitives/<backend>/`, one file per concern so a kernel can be tuned in isolation, and the generated source only calls them. `dynamik/layout.py` turns the bundle's tensors into one 64-byte-aligned blob and a table of entries
 (`vec`, `mat`, `bits`) with offsets. Matrices stay in their stored format; NVFP4 is repacked so that byte
 `b` of a 16-block holds element `b` in the low nibble and `b+8` in the high one, with a 256-entry factor
 table per tensor. A backend generator emits one source file in which the config's layers are unrolled,
@@ -131,12 +137,14 @@ a spin barrier; small computations (norms, mHC, routing, residual updates) are r
 private data, which is cheaper than a barrier. Rows are decoded once and used for up to 8 tokens;
 software prefetch runs two rows ahead; threads spin ~10 ms between calls and then sleep.
 
-**cuda** (`primitives/cuda`): a warp owns a weight row, each lane reads 8 consecutive weights, the row is
+**zig** (`primitives/zig`): the same SPMD design written with `@Vector(8, f32)`, comptime sizes and `@prefetch`; `v0id.zig` is the public surface, the other files are `base` (vector math), `par` (pool), `gemm` (formats, row dots), `norm`, `attention`, `moe`, `ple`, `head`. NVFP4 magnitudes are rebuilt from the three code bits with integer arithmetic on the float exponent and mantissa, no table or permute needed. Built with `zig build-lib -O ReleaseFast -mcpu=native -lc` (libc is needed for threads in a shared library); `V0ID_ZIG_MODE=ReleaseSafe` turns on runtime checks while debugging.
+
+**cuda** (`primitives/cuda`, files `base gemm norm embed attention moe head`): a warp owns a weight row, each lane reads 8 consecutive weights, the row is
 reduced with shuffles and reused for all tokens of the call. Attention is one block per (query, head) with
 scores in shared memory; routing and expert dispatch are per-token kernels reading expert tables from
 device memory. Needs nvcc and a g++ it supports (≤ 12; `NVCC_CCBIN` overrides).
 
-**Both** share the session logic: KV cache addressed by position, reuse of the prompt prefix shared with
+**All backends** share the session logic: KV cache addressed by position, reuse of the prompt prefix shared with
 the previous turn, chunked prefill (128 tokens), and for prefill no work beyond what the last token
 needs: layers after the last K/V owner (and the head) process only the last row; the last owner stores K/V
 for all rows and continues with the last row. Context beyond `context_len` raises `ContextFull`
@@ -146,13 +154,30 @@ for all rows and continues with the last row. Context beyond `context_len` raise
 implementing `_forward`) and `primitives/<name>/`; `tests/test_runtime.py` runs every layer layout
 against the PyTorch model, so a new backend is checked by adding its name to `BACKENDS` there.
 
-## 5. Numbers and limits
+## 5. Embedding and extending
 
-33M model, i5-14600KF (cpp, 8 threads): decode ~5000 tokens/s, prefill ~30k tokens/s; one thread:
-~2300 / ~12k. Tesla P4 (cuda): decode ~730 tokens/s (about 100 launches per token), prefill ~23k tokens/s.
+`chat.py MODEL.srs --backend cpp|zig|cuda --export DIR` writes `libv0id.so`, `weights.bin` (the blob the
+library's offsets are compiled against), `v0id.h`, `model.json`, `tokenizer.json` and the config. The ABI
+is `v0id_create`, `v0id_forward` (returns 0, or 1 and touches nothing when the token count or positions
+are out of range; at most `V0ID_MAX_TOKENS_PER_CALL` tokens per call, KV cache addressed by position) and
+`v0id_destroy`; the CPU libraries take `(weights, threads)`, the CUDA one `(weights, bytes, device)`. It
+is loadable from any language with a C FFI; the tests load it through bare `ctypes` and the same library
+was called from a C program. Tokenization stays with the host.
+
+*Tuning:* kernels are the files of `primitives/<language>/`; their text is part of the build key.
+*A new language:* `dynamik/<name>.py` builds on `layout.py` (blob + entries) and `session.py`, emits source from
+the config (see `dynamik/cpp.py` and `dynamik/zig.py`: same structure, different syntax), compiles it
+and exposes the ABI above; adding the name to `BACKENDS` in `tests/test_runtime.py` runs the whole layout
+matrix against PyTorch. *A new layer type or feature:* the PyTorch definition and config schema in `models/`
+plus one emitter per backend.
+
+## 6. Numbers and limits
+
+33M model, i5-14600KF (cpp and zig, 8 threads): decode ~4600 tokens/s, prefill ~30k tokens/s; one thread:
+~2100 / ~12.5k. A forward pass costs ~160 µs inside the library at 8 threads (a barrier is ~0.3 µs, a pfor ~0.7 µs, so most of it is the critical path of small stages); the remaining time per generated token is Python: numpy top-k/top-p sampling is ~40 µs. Tesla P4 (cuda): decode ~730 tokens/s (about 100 launches per token), prefill ~23k tokens/s.
 Agreement with the PyTorch model: fp32 ~5e-6 on logits of scale 15, fp16 weights ~4e-3, NVFP4 on packed
 codes ~1e-6 against the QAT forward.
 
 Limits: only the `v0id` architecture; all attention layers share one `head_dim`; sampling is temperature,
-top-k, top-p; the Rust backend is not written yet; CUDA decode is launch-bound (CUDA graphs would
+top-k, top-p; the Rust backend is not written yet; sampling runs in numpy; CUDA decode is launch-bound (CUDA graphs would
 help); training has no resume.

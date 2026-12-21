@@ -56,12 +56,21 @@ class FfnConfig:
 
 
 @dataclass
+class KeepConfig:
+    every: int = 1                   # selected tokens: positions p with p % every == offset
+    offset: int = 0                  # stagger layers by giving them different offsets
+    mode: str = 'skip'               # skip: unselected tokens bypass the whole layer (no compute, no KV write)
+    #                                  attn: every token runs the FFN, only selected tokens do attention and write KV
+
+
+@dataclass
 class LayerConfig:
     type: str = 'block'              # block (attention + ffn) | recurrent (ffn applied `loops` times)
     attn: Optional[AttnConfig] = None
     ffn: FfnConfig = field(default_factory=FfnConfig)
     loops: int = 1                   # recurrent
     ple: bool = True                 # read the per-layer embedding after this layer
+    keep: Optional[KeepConfig] = None  # which token positions this layer processes; null = all
 
 
 @dataclass
@@ -81,6 +90,15 @@ class ModelConfig:
     @property
     def ple_layers(self):
         return [i for i, layer in enumerate(self.layers) if layer.ple and self.ple_dim]
+
+    def schedule(self, i):
+        """(every, offset) of layer i: positions p with p % every == offset are the selected tokens."""
+        keep = self.layers[i].keep
+        return (keep.every, keep.offset) if keep else (1, 0)
+
+    def keep_mode(self, i):
+        keep = self.layers[i].keep
+        return keep.mode if keep and keep.every > 1 else None
 
     @property
     def head_dim(self):
@@ -112,9 +130,11 @@ def _layer(data, index):
         raise ValueError(f'{where}: a recurrent layer has no attention')
     attn = data.pop('attn', None)
     ffn = data.pop('ffn', None)
+    keep = data.pop('keep', None)
     layer = _build(LayerConfig, data, where)
     layer.attn = None if attn is None else _build(AttnConfig, attn, where + '.attn')
     layer.ffn = _build(FfnConfig, ffn, where + '.ffn')
+    layer.keep = None if keep is None else _build(KeepConfig, keep, where + '.keep')
     return layer
 
 
@@ -195,6 +215,14 @@ def validate(c):
                 raise ValueError(f'{where}.ffn.top_k must be in [1, experts]')
             if f.router_bias_lr < 0:
                 raise ValueError(f'{where}.ffn.router_bias_lr must be >= 0')
+        if layer.keep is not None:
+            _positive(layer.keep.every, where + '.keep.every')
+            if not isinstance(layer.keep.offset, int) or not 0 <= layer.keep.offset < layer.keep.every:
+                raise ValueError(f'{where}.keep.offset must be in [0, every)')
+            if layer.keep.mode not in ('skip', 'attn'):
+                raise ValueError(f"{where}.keep.mode must be 'skip' or 'attn'")
+            if layer.keep.mode == 'attn' and layer.type != 'block':
+                raise ValueError(f"{where}: keep.mode 'attn' needs attention, so a block layer")
         if layer.type == 'recurrent':
             _positive(layer.loops, where + '.loops')
         elif layer.loops != 1:

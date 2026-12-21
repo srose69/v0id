@@ -166,8 +166,8 @@ class LocalGQA(nn.Module):
         self._tables = {}
         self.last_kv_ptrs = None  # integer diagnostics only
 
-    def rope(self, x):
-        length = x.shape[-2]
+    def rope(self, x, positions, length):
+        """x [B, heads, rows, hd]; positions [rows] absolute token positions (< length)."""
         key = (x.device, x.dtype)
         cached = self._tables.get(key)
         if cached is None or cached[0].shape[0] < length:
@@ -176,39 +176,52 @@ class LocalGQA(nn.Module):
                     * self.inv_freq.float()[None, :]
                 cached = self._tables[key] = ((angles.cos() * self.rope_scale).to(x.dtype),
                                               (angles.sin() * self.rope_scale).to(x.dtype))
-        cos, sin = cached[0][:length], cached[1][:length]
+        cos, sin = cached[0][positions], cached[1][positions]
         even, odd = x[..., 0::2], x[..., 1::2]
         return torch.stack((even * cos - odd * sin, even * sin + odd * cos), -1).flatten(-2)
 
-    def forward(self, x, kv=None, attention_padding_mask=None):
-        batch, length, _ = x.shape
-        q = self.rope(self.q_proj(x).view(batch, length, self.n_heads, self.head_dim).transpose(1, 2))
+    def forward(self, x, kv=None, attention_padding_mask=None, positions=None, length=None):
+        """x [B, rows, dim]: the rows this layer processes, at absolute token `positions` (default 0..rows-1;
+        `length` is the full sequence length). K/V returned as (k, v, key positions, key validity) so that a
+        kv_from layer, which may process other rows, can mask by position."""
+        batch, rows, _ = x.shape
+        if positions is None:
+            positions = torch.arange(rows, device=x.device)
+        length = length or rows
+        q = self.rope(self.q_proj(x).view(batch, rows, self.n_heads, self.head_dim).transpose(1, 2), positions, length)
         if self.reuse_kv:
             if kv is None:
                 raise ValueError('this layer needs the K/V of its kv_from layer')
-            k, v = kv
+            k, v, key_pos, key_valid = kv
         else:
             if kv is not None:
                 raise ValueError('only kv_from layers accept cross-layer K/V')
-            k = self.rope(self.k_proj(x).view(batch, length, self.n_kv_heads, self.head_dim).transpose(1, 2))
-            v = self.v_proj(x).view(batch, length, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            k = self.rope(self.k_proj(x).view(batch, rows, self.n_kv_heads, self.head_dim).transpose(1, 2), positions, length)
+            v = self.v_proj(x).view(batch, rows, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            key_pos, key_valid = positions, attention_padding_mask
         self.last_kv_ptrs = (k.data_ptr(), v.data_ptr())
+        if attention_padding_mask is not None and attention_padding_mask.shape != (batch, rows):
+            raise ValueError('attention_padding_mask must be [batch, rows], True=valid')
+        keys = k.shape[2]
+        if keys == 0:                      # nothing to attend to: the attention contributes zero
+            return self.o_proj(torch.zeros_like(q).transpose(1, 2).contiguous().view(batch, rows, -1)), (k, v, key_pos, key_valid)
         repeats = self.n_heads // self.n_kv_heads
-        if attention_padding_mask is not None and attention_padding_mask.shape != (batch, length):
-            raise ValueError('attention_padding_mask must be [batch, length], True=valid')
         expanded_k, expanded_v = k.repeat_interleave(repeats, dim=1), v.repeat_interleave(repeats, dim=1)
         branches = []
+        distance = positions[:, None] - key_pos[None, :]
         for window in self.windows:
-            allowed = local_causal_mask(length, window, x.device)[None, None]
-            if attention_padding_mask is not None:
-                allowed = allowed & attention_padding_mask[:, None, None, :].bool()
-            branches.append(F.scaled_dot_product_attention(
-                q, expanded_k, expanded_v, attn_mask=allowed, dropout_p=0.0))
+            allowed = ((distance >= 0) & (distance < window))[None, None]
+            if key_valid is not None:
+                allowed = allowed & key_valid[:, None, None, :].bool()
+            has_keys = allowed.any(-1, keepdim=True)          # rows without any visible key attend to nothing
+            allowed = allowed | (~has_keys & (torch.arange(keys, device=x.device) == 0))
+            branch = F.scaled_dot_product_attention(q, expanded_k, expanded_v, attn_mask=allowed, dropout_p=0.0)
+            branches.append(branch * has_keys.to(branch.dtype))
         attended = branches[0]
         if self.window_gate is not None:
-            gate = self.window_gate(x).view(batch, length, self.n_heads, len(self.windows)).softmax(-1)
+            gate = self.window_gate(x).view(batch, rows, self.n_heads, len(self.windows)).softmax(-1)
             attended = sum(gate[..., i].transpose(1, 2).unsqueeze(-1) * b for i, b in enumerate(branches))
-        return self.o_proj(attended.transpose(1, 2).contiguous().view(batch, length, -1)), (k, v)
+        return self.o_proj(attended.transpose(1, 2).contiguous().view(batch, rows, -1)), (k, v, key_pos, key_valid)
 
 
 def make_ffn(c, ffn):
@@ -226,10 +239,22 @@ class AttnLayer(nn.Module):
         self.ffn_residual = residual_connection(c)
         self.ple_read = PerLayerEmbeddingRead(c.dim, c.ple_dim, c.norm_eps) if with_ple else None
 
-    def forward(self, x, kv=None, attention_padding_mask=None, per_layer_input=None):
-        layer_input, state = self.attn_residual.prepare(x)
-        out, kv = self.attn(self.attn_norm(layer_input), kv, attention_padding_mask)
-        x = self.attn_residual.merge(out, state)
+    def forward(self, x, kv=None, attention_padding_mask=None, per_layer_input=None, positions=None, length=None,
+                attn_rows=None):
+        """attn_rows: indices of the tokens that do attention (keep.mode 'attn'); the others skip that sublayer
+        and still run the FFN. Otherwise attention covers every row of x (at `positions`, if given)."""
+        if attn_rows is None:
+            layer_input, state = self.attn_residual.prepare(x)
+            out, kv = self.attn(self.attn_norm(layer_input), kv, attention_padding_mask, positions, length)
+            x = self.attn_residual.merge(out, state)
+        elif attn_rows.numel() == 0:
+            kv = None                       # no selected token in this sequence: the attention sublayer is skipped
+        else:
+            valid = None if attention_padding_mask is None else attention_padding_mask.index_select(1, attn_rows)
+            selected = x.index_select(1, attn_rows)
+            layer_input, state = self.attn_residual.prepare(selected)
+            out, kv = self.attn(self.attn_norm(layer_input), kv, valid, attn_rows, length)
+            x = x.index_copy(1, attn_rows, self.attn_residual.merge(out, state))
         layer_input, state = self.ffn_residual.prepare(x)
         normed = self.ffn_norm(layer_input)
         ffn_out = (self.ffn(normed, valid_tokens=attention_padding_mask)
@@ -250,7 +275,7 @@ class RecurrentLayer(nn.Module):
         self.residual = residual_connection(c)
         self.ple_read = PerLayerEmbeddingRead(c.dim, c.ple_dim, c.norm_eps) if with_ple else None
 
-    def forward(self, x, kv=None, attention_padding_mask=None, per_layer_input=None):
+    def forward(self, x, kv=None, attention_padding_mask=None, per_layer_input=None, positions=None, length=None):
         for _ in range(self.loops):
             layer_input, state = self.residual.prepare(x)
             normed = self.norm(layer_input)

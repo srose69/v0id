@@ -1,0 +1,19 @@
+# Staggered sparse attention in the LoomFormer-Paraplex style (mode attn): every token runs every FFN, but each
+# layer attends over and stores only every second token, with alternating offsets. KV memory is halved at
+# every layer and the layers together still see every token.
+arch: v0id
+name: v0id-sparse-attn
+vocab_size: 16384
+context_len: 2048
+dim: 256
+embedding_dim: 64
+ple_dim: 64
+rope: {type: default}
+residual: {type: mhc, streams: 2, sinkhorn_iters: 12}
+layers:
+  - {type: block, keep: {every: 2, offset: 0, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 2, offset: 1, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 2, offset: 0, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 2, offset: 1, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 2, offset: 0, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}
+  - {type: block, keep: {every: 2, offset: 1, mode: attn}, attn: {heads: 4, kv_heads: 2, head_dim: 64, window: 2048}, ffn: {kind: swimglu, hidden: 512}}

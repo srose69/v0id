@@ -74,6 +74,11 @@ class V0ID(nn.Module):
         return {f'block{i + 1}': b.ffn.stats() for i, b in enumerate(self.blocks)
                 if isinstance(b.ffn, RoutedMoE)}
 
+    @staticmethod
+    def empty_kv(x, attn):
+        none = x.new_zeros(x.shape[0], attn.kv_heads, 0, attn.head_dim)
+        return none, none, torch.zeros(0, dtype=torch.long, device=x.device), None
+
     def forward(self, input_ids, attention_padding_mask=None):
         if input_ids.ndim != 2 or input_ids.shape[1] == 0:
             raise ValueError('input_ids must be nonempty [batch, sequence]')
@@ -86,9 +91,25 @@ class V0ID(nn.Module):
         payloads = self.ple(original, input_ids).unbind(-2) if self.ple is not None else ()
         kvs = {}
         for i, (layer, block) in enumerate(zip(c.layers, self.blocks)):
-            shared = kvs[layer.attn.kv_from] if layer.attn and layer.attn.kv_from is not None else None
-            x, kv = block(x, kv=shared, attention_padding_mask=attention_padding_mask,
-                          per_layer_input=payloads[self.ple_index[i]] if i in self.ple_index else None)
+            shared = kvs.get(layer.attn.kv_from) if layer.attn and layer.attn.kv_from is not None else None
+            payload = payloads[self.ple_index[i]] if i in self.ple_index else None
+            every, offset = c.schedule(i)
+            mode = c.keep_mode(i)
+            idx = torch.arange(offset, input_ids.shape[1], every, device=input_ids.device) if mode else None
+            kv = None
+            if mode is None:
+                x, kv = block(x, kv=shared, attention_padding_mask=attention_padding_mask, per_layer_input=payload)
+            elif mode == 'attn':
+                # every token runs the FFN; only the selected ones do attention and write K/V
+                x, kv = block(x, kv=shared, attention_padding_mask=attention_padding_mask, per_layer_input=payload,
+                              length=input_ids.shape[1], attn_rows=idx)
+            elif idx.numel():
+                # skip: the layer processes only the selected positions; the others never reach it
+                valid = None if attention_padding_mask is None else attention_padding_mask.index_select(1, idx)
+                rows, kv = block(x.index_select(1, idx), kv=shared, attention_padding_mask=valid,
+                                 per_layer_input=None if payload is None else payload.index_select(1, idx),
+                                 positions=idx, length=input_ids.shape[1])
+                x = x.index_copy(1, idx, rows)
             if layer.attn and layer.attn.kv_from is None:
-                kvs[i] = kv
+                kvs[i] = kv if kv is not None else self.empty_kv(x, layer.attn)
         return self.head(self.final_norm(self.hc_head(x)))

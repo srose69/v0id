@@ -1,0 +1,27 @@
+# Thin and deep: sixteen narrow blocks, K/V shared in pairs so only eight caches exist. Two streams of mHC.
+arch: v0id
+name: v0id-thin-deep
+vocab_size: 16384
+context_len: 2048
+dim: 192
+embedding_dim: 48
+ple_dim: 48
+rope: {type: default}
+residual: {type: mhc, streams: 2, sinkhorn_iters: 12}
+layers:
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 256}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 256, kv_from: 0}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 256}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 256, kv_from: 2}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 512}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 512, kv_from: 4}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 512}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 512, kv_from: 6}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 1024}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 1024, kv_from: 8}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 1024}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 1024, kv_from: 10}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 2048}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 2048, kv_from: 12}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 2048}, ffn: {kind: swimglu, hidden: 384}}
+  - {type: block, attn: {heads: 6, kv_heads: 2, head_dim: 32, window: 2048, kv_from: 14}, ffn: {kind: swimglu, hidden: 384}}
