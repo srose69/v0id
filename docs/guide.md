@@ -177,6 +177,29 @@ and exposes the ABI above; adding the name to `BACKENDS` in `tests/test_runtime.
 matrix against PyTorch. *A new layer type or feature:* the PyTorch definition and config schema in `models/`
 plus one emitter per backend.
 
+### Go, natively
+
+`chat.py MODEL.srs --backend go --export DIR` writes a Go module (`go.mod`, module name `v0idmodel`): the package
+`v0id` (hand-written kernels from `primitives/go` and the generated `model.go`), the package `v0text`
+(`text/go`: tokenizer, `ChatPrompt`, `Stream`, `Sample`, `Generate`), `weights.bin`, `tokenizer.json` and
+`cmd/chat`, a chat program that is also the shortest example of embedding:
+
+```go
+blob, _ := os.ReadFile("weights.bin")
+model, _ := v0id.New(blob, 8)                       // 8 goroutines share the work
+tok, _ := v0text.Load(tokenizerJSON)
+prompt, _ := tok.ChatPrompt([]v0text.Message{{Text: "hello"}}, 384)
+out, reason, _ := v0text.Generate(tok, model.Forward, v0id.Vocab, v0id.ContextLen, v0id.MaxTokensPerCall,
+    prompt, 120, v0text.Sampling{Temperature: .8, TopP: .9, TopK: 40}, v0text.NewRng(42), func(s string) { fmt.Print(s) })
+```
+
+The package uses only the standard library (`unsafe` for the views of the weight blob), reads f32, f16 and NVFP4
+weights in place and decodes a row at a time, so the file is the memory. The kernels are scalar Go; the
+compiler fuses multiply-adds when built with `GOAMD64=v3`. On the 33M model with 8 goroutines on an
+i5-14600KF it decodes ~1250 tokens/s (395 with one), a quarter of the C++ backend; an assembly dot product is
+the obvious next step and fits next to the Go code as a build-tagged file. `Forward` returns `ErrRange` instead
+of touching memory for a call outside `[0, ContextLen)` or with more than `MaxTokensPerCall` tokens.
+
 ## 6. Numbers and limits
 
 33M model, i5-14600KF (cpp and zig, 8 threads): decode ~4600 tokens/s, prefill ~30k tokens/s; one thread:

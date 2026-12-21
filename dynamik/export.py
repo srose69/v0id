@@ -4,6 +4,7 @@ the tokenizer. No Python is needed to run the exported model."""
 import json
 import os
 import shutil
+import subprocess
 
 HEADER = """/* v0id runtime ABI: {name} ({backend}). Generated; the library only works with weights.bin
  * from this directory (weight offsets and sizes are compiled in). */
@@ -43,6 +44,8 @@ CREATE = {
 
 
 def export_runtime(session, cfg, meta, tokenizer_json, directory, backend):
+    if backend == 'go':
+        return export_go(session, cfg, meta, tokenizer_json, directory)
     os.makedirs(directory, exist_ok=True)
     library = os.path.join(directory, 'libv0id.so')
     shutil.copy(session.lib_path, library)
@@ -56,3 +59,113 @@ def export_runtime(session, cfg, meta, tokenizer_json, directory, backend):
         json.dump({**meta, 'backend': backend, 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len,
                    'max_tokens_per_call': session.chunk, 'weights_bytes': int(session.blob.nbytes)}, stream, indent=1)
     return library
+
+
+DEMO = '''// A chat with an exported v0id model, and the shortest example of embedding one in a Go program.
+//
+//   go run ./cmd/chat -message "hello"
+//   go run ./cmd/chat -prompt "Once upon a time" -tokens 80
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"v0idmodel/v0id"
+	"v0idmodel/v0text"
+)
+
+func main() {
+	weights := flag.String("weights", "weights.bin", "the weight blob")
+	tokenizer := flag.String("tokenizer", "tokenizer.json", "the tokenizer")
+	message := flag.String("message", "", "one user message (chat models)")
+	prompt := flag.String("prompt", "", "raw text to continue")
+	tokens := flag.Int("tokens", 120, "tokens to generate")
+	temperature := flag.Float64("temperature", 0.8, "0 = greedy")
+	topP := flag.Float64("top-p", 0.9, "")
+	topK := flag.Int("top-k", 40, "")
+	seed := flag.Uint64("seed", 42, "")
+	threads := flag.Int("threads", 4, "goroutines sharing the work")
+	ids := flag.Bool("ids", false, "print the generated token ids instead of the text")
+	flag.Parse()
+
+	blob, err := os.ReadFile(*weights)
+	check(err)
+	tokJSON, err := os.ReadFile(*tokenizer)
+	check(err)
+	tok, err := v0text.Load(tokJSON)
+	check(err)
+	model, err := v0id.New(blob, *threads)
+	check(err)
+	defer model.Close()
+
+	var start []int32
+	switch {
+	case *message != "":
+		start, err = tok.ChatPrompt([]v0text.Message{{Text: *message}}, min(384, v0id.ContextLen/2))
+		check(err)
+	case *prompt != "":
+		body, err := tok.Encode(*prompt)
+		check(err)
+		start = append([]int32{v0text.BOS}, body...)
+	default:
+		fmt.Fprintln(os.Stderr, "give -message or -prompt")
+		os.Exit(2)
+	}
+	cfg := v0text.Sampling{Temperature: float32(*temperature), TopP: float32(*topP), TopK: *topK}
+	var printed strings.Builder
+	out, reason, err := v0text.Generate(tok, model.Forward, v0id.Vocab, v0id.ContextLen, v0id.MaxTokensPerCall, start, *tokens, cfg,
+		v0text.NewRng(*seed), func(s string) {
+			if !*ids {
+				fmt.Print(s)
+			}
+			printed.WriteString(s)
+		})
+	check(err)
+	if *ids {
+		fmt.Println(out)
+	} else {
+		fmt.Println()
+	}
+	fmt.Fprintf(os.Stderr, "[%d tokens, stopped: %s]\\n", len(out), reason)
+}
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+'''
+
+
+def export_go(session, cfg, meta, tokenizer_json, directory):
+    """A Go module: the generated package v0id, the text layer v0text, weights.bin, tokenizer.json and a demo."""
+    from . import ROOT
+    from .go import GO_MOD
+    out = str(directory)
+    for sub in ('v0id', 'v0text', os.path.join('cmd', 'chat')):
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    with open(os.path.join(out, 'go.mod'), 'w', encoding='utf-8') as stream:
+        stream.write(GO_MOD)
+    for name, text in session.package.items():
+        with open(os.path.join(out, 'v0id', name), 'w', encoding='utf-8') as stream:
+            stream.write(text)
+    text_dir = os.path.join(ROOT, 'text', 'go', 'v0text')
+    for name in sorted(os.listdir(text_dir)):
+        if name.endswith('.go') and not name.endswith('_test.go'):
+            shutil.copy(os.path.join(text_dir, name), os.path.join(out, 'v0text', name))
+    with open(os.path.join(out, 'cmd', 'chat', 'main.go'), 'w', encoding='utf-8') as stream:
+        stream.write(DEMO)
+    session.layout.data.tofile(os.path.join(out, 'weights.bin'))
+    with open(os.path.join(out, 'tokenizer.json'), 'w', encoding='utf-8') as stream:
+        stream.write(tokenizer_json)
+    with open(os.path.join(out, 'model.json'), 'w', encoding='utf-8') as stream:
+        json.dump({**meta, 'backend': 'go', 'vocab_size': cfg.vocab_size, 'context_len': cfg.context_len,
+                   'max_tokens_per_call': 128, 'weights_bytes': int(session.layout.data.nbytes)}, stream, indent=1)
+    gofmt = os.path.join(os.path.dirname(os.path.realpath(__import__('shutil').which('go') or '/usr/local/go/bin/go')), 'gofmt')
+    if os.path.exists(gofmt):
+        subprocess.run([gofmt, '-w', out], capture_output=True)
+    return out

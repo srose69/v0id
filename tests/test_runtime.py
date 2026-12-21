@@ -1,5 +1,6 @@
 """pack.py + dynamik (C++ backend) + chat.py against the PyTorch model."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -35,9 +36,19 @@ def _php_available():
         return False
 
 
+def _go_available():
+    try:
+        from dynamik.go import go_command
+        go_command()
+        return True
+    except Exception:
+        return False
+
+
 BACKENDS = ['cpp', pytest.param('zig', marks=pytest.mark.skipif(not _zig_available(), reason='needs zig (pip install ziglang)')),
             pytest.param('cuda', marks=pytest.mark.skipif(not CUDA, reason='needs CUDA')),
-            pytest.param('php', marks=pytest.mark.skipif(not _php_available(), reason='needs php-cli'))]
+            pytest.param('php', marks=pytest.mark.skipif(not _php_available(), reason='needs php-cli')),
+            pytest.param('go', marks=pytest.mark.skipif(not _go_available(), reason='needs go'))]
 
 
 def variant(name):
@@ -297,3 +308,24 @@ def test_php_worker_processes_split_experts_and_the_vocabulary(tmp_path, tok, bl
     import subprocess as sp
     leftovers = sp.run(['pgrep', '-f', session.script], capture_output=True, text=True).stdout.split()
     assert not leftovers, 'worker processes outlived the session'
+
+
+@pytest.mark.skipif(not _go_available(), reason='needs go')
+def test_exported_go_module_builds_and_generates_the_tokens_of_another_backend(tmp_path, tok):
+    import subprocess as sp
+    from chat import generate
+    from dynamik.export import export_runtime
+    from dynamik.go import go_command
+    model, session, meta = make_bundle(tmp_path, tok, variant('default'), backend='go')
+    export_runtime(session, config_from_dict(load_bundle(tmp_path / 'm.srs')[1]), meta, tok.to_str(), tmp_path / 'out', 'go')
+    env = {**os.environ, 'GOFLAGS': '-mod=mod', 'GOTOOLCHAIN': 'local', 'CGO_ENABLED': '0'}
+    built = sp.run([go_command(), 'build', '-o', 'chat.bin', './cmd/chat'], cwd=tmp_path / 'out', capture_output=True, text=True, env=env)
+    assert built.returncode == 0, built.stderr
+    (tmp_path / 'cpp').mkdir()
+    _, reference, _ = make_bundle(tmp_path / 'cpp', tok, variant('default'), backend='cpp')
+    prompt = [2] + tok.encode('hello there my friend', add_special_tokens=False).ids
+    want = generate(reference, tok, prompt, 14, 0.0, 0.9, 40, np.random.default_rng(0))['token_ids']
+    done = sp.run(['./chat.bin', '-prompt', 'hello there my friend', '-tokens', '14', '-temperature', '0', '-ids', '-threads', '2'],
+                  cwd=tmp_path / 'out', capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().replace(' ', ',')) == want

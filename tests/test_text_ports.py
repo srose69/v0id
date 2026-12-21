@@ -1,0 +1,28 @@
+"""The text-layer ports in other languages reproduce the Python / C reference on a fixed set of inputs."""
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from .conftest import ROOT
+from .test_text import CORPUS, lib, trained, tok  # noqa: F401  (fixtures)
+from .text_fixtures import build
+
+
+@pytest.fixture(scope='module')
+def fixture_file(lib, trained, tok, tmp_path_factory):  # noqa: F811
+    keep = os.environ.get('V0T_FIXTURE_DIR')            # keep the file for running a port by hand
+    path = (__import__('pathlib').Path(keep) if keep else tmp_path_factory.mktemp('fixtures')) / 'text.json'
+    path.write_text(json.dumps(build(lib, trained, tok), ensure_ascii=False))
+    return path
+
+
+def test_go_text_layer_matches_the_reference(fixture_file):
+    go = shutil.which('go') or '/usr/local/go/bin/go'
+    if not os.path.exists(go):
+        pytest.skip('needs go')
+    done = subprocess.run([go, 'test', '-count=1', './...'], cwd=ROOT / 'text' / 'go', capture_output=True, text=True,
+                          env={**os.environ, 'V0T_FIXTURES': str(fixture_file), 'GOFLAGS': '-mod=mod', 'GOTOOLCHAIN': 'local'})
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]

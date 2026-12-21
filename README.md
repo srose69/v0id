@@ -63,10 +63,11 @@ kernels are produced from the config, not written for a fixed shape.
 
 **Runtimes**
 - Kernels generated from the config for exactly that model: layers unrolled, sizes, formats and weight offsets baked in, compiled once and cached next to the bundle.
-- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `php`.
+- Backends: `cpp` (AVX2/FMA, own thread pool, software prefetch), `zig`, `cuda`, `go` (no cgo, no assembly), `php`.
 - fp16 is converted in registers; NVFP4 is multiplied straight from the packed codes, never expanded.
 - PHP backend: matrix products through FFI to a CBLAS library (OpenBLAS or the system BLAS), a pure-PHP fallback, worker processes with shared memory.
-- `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI.
+- `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI. With `--backend go` it writes a ready Go module instead: the model as a Go package, the text layer, the weights and a chat program.
+- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`) and in Go (`text/go`), tested against the Python implementation.
 - Out-of-range calls return an error code and touch no memory; long prompts are split into chunks.
 - Chat, raw continuation, `--bench` and `--info` from one entry point.
 
@@ -130,12 +131,12 @@ python pack.py runs/<run>/best.pt -o chat.srs && python chat.py chat.srs
   language: a backend is a generator plus those primitives, and the test-suite checks any backend
   against the PyTorch model on every layer layout automatically.
 - **Embed anywhere.** `chat.py --export DIR` writes `libv0id.so`, `weights.bin` and a C header. The
-  ABI is three functions. Call it from C, C++, Rust, Go, Zig, Python, Node, Java, C#, PHP (through FFI), a game engine, a
-  plugin host: anything that can load a shared library. The library is the forward pass and the KV
-  cache and nothing else: no Python, no framework, no runtime dependency for that part. Tokenization,
-  detokenization and sampling stay with the host (`tokenizer.json` is a standard Hugging Face file,
-  sampling is a few lines over the returned logits) unless you write a kernel for them, which would
-  make a great contribution.
+  ABI is three functions. Call it from C, C++, Rust, Zig, Python, Node, Java, C#, PHP (through FFI), a game
+  engine, a plugin host: anything that can load a shared library. The library is the forward pass and the
+  KV cache; the tokenizer, the chat prompt format and the sampler are a second small C file (`text/c`) with
+  no dependencies. Where FFI is awkward there are native backends: **Go** (`--backend go`) exports a plain
+  Go module, no cgo, with the model, the tokenizer and the sampler in Go and a chat program to start from;
+  **PHP** runs in the interpreter itself.
 
 ## Two models, one codebase
 
@@ -236,6 +237,7 @@ and compiles it into `.v0id_kernels/` next to the bundle.
 | `cpp` | works | AVX2/FMA, own thread pool with spin barriers, software prefetch | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `zig` | works | the same design in Zig: `@Vector`, comptime sizes, NVFP4 by integer arithmetic | **4600** (1 thread: 2100) | 30 000 (1 thread: 12 500) | i5-14600KF, 8 threads |
 | `cuda` | works | warp-per-row kernels on the same formats | 730 (launch-bound) | 23 000 | Tesla P4 |
+| `go` | works | plain Go: no cgo, no assembly, rows decoded on the fly, goroutine pool; exports as a Go module | **1250** (1 thread: 395) | 6000 (1 thread: 1570) | i5-14600KF, 8 goroutines |
 | `php` + OpenBLAS | works | PHP kernels, matrix products through FFI to OpenBLAS | 430 | 560 | i5-14600KF, main + 2 worker processes |
 | `php` + system BLAS | works | the same through the stock netlib `libblas` | 275 | 310 | i5-14600KF, main + 4 worker processes |
 | `php`, pure loops | works | no FFI at all, opcache JIT | 69 | 65 | i5-14600KF, main + 4 worker processes |
