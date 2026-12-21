@@ -62,7 +62,7 @@ def load_tg_messages(path):
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        data = [json.loads(line) for line in text.split('\n') if line.strip()]   # not splitlines(): JSON allows U+2028 & co inside strings
     if isinstance(data, dict):
         data = data.get('messages', [data])
     if not isinstance(data, list) or not all(isinstance(m, dict) for m in data):
@@ -99,7 +99,7 @@ def pt_documents(paths, tgx=False):
     texts = []
     for path in files:
         if path.suffix == '.jsonl':
-            for line in path.read_text(encoding='utf-8').splitlines():
+            for line in path.read_text(encoding='utf-8').split('\n'):
                 if line.strip():
                     row = json.loads(line)
                     text = row.get('text') or '\n'.join(m['content'] for m in row.get('messages', []))
@@ -187,7 +187,7 @@ def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None
         rows = [messages for _, messages in keyed]
     else:
         for path in files:
-            for line in path.read_text(encoding='utf-8').splitlines():
+            for line in path.read_text(encoding='utf-8').split('\n'):
                 if line.strip():
                     messages = json.loads(line)['messages']
                     if len(messages) < 2 or messages[-1]['role'] != 'assistant':

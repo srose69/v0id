@@ -140,3 +140,15 @@ def test_tgx_top_picks_the_most_trainable_people_but_not_channels(tmp_path):
     assert len(D.sft_dialogues([export], tgx=True, top=1)) == 20
     with pytest.raises(ValueError, match='tgx-target'):
         D.sft_dialogues([export], tgx=True)
+
+
+def test_jsonl_rows_survive_unicode_line_separators_inside_a_string(tmp_path):
+    """JSON allows U+2028, U+2029, NEL and form feeds raw inside a string; str.splitlines() would cut such a row in two."""
+    odd = 'first second third\x85fourth\x0cfifth'
+    pt = tmp_path / 'pt.jsonl'
+    pt.write_text(json.dumps({'text': odd}, ensure_ascii=False) + '\n' + json.dumps({'text': 'plain'}) + '\n', encoding='utf-8')
+    assert D.pt_documents([pt]) == [odd, 'plain']
+    sft = tmp_path / 'sft.jsonl'
+    messages = [{'role': 'user', 'content': odd}, {'role': 'assistant', 'content': 'ok'}]
+    sft.write_text((json.dumps({'messages': messages}, ensure_ascii=False) + '\n') * 14, encoding='utf-8')     # 14 is the least that splits
+    assert D.sft_dialogues([sft]) == [messages] * 14
