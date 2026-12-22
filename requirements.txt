@@ -1,6 +1,6 @@
 torch>=2.6
 numpy
-tokenizers
+tokenizers>=0.22,<1.0     # 1.0 reworks the Python API (no Tokenizer.encode, no trainers) and calls itself "not for release yet"
 pyyaml
 
 # runtime: cpp backend needs g++ / clang++; zig backend: pip install ziglang; php backend: php-cli 8.x (JIT: opcache); go backend: Go 1.21+; java / javame backends: a JDK 8+ (Vector API: 16+; the phone build also needs Maven Central once); cuda backend: nvcc and g++ <= 12; rust: planned
