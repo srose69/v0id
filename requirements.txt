@@ -1,12 +1,11 @@
-torch>=2.6
-numpy
-tokenizers>=0.22,<1.0     # 1.0 reworks the Python API (no Tokenizer.encode, no trainers) and calls itself "not for release yet"
-pyyaml
+torch>=2.16
+numpy>=2.5
+tokenizers>=0.23,<1.0     # 1.0 reworks the Python API (no Tokenizer.encode, no trainers) and calls itself "not for release yet"
+pyyaml>=6.0.5
 
 # runtime: cpp backend needs g++ / clang++; zig backend: pip install ziglang; php backend: php-cli 8.x (JIT: opcache); go backend: Go 1.21+; java / javame backends: a JDK 8+ (Vector API: 16+; the phone build also needs Maven Central once); cuda backend: nvcc and g++ <= 12; rust: planned
 # optional
 # mlops-optimizers + nvfp4effma   --optim adamw on CUDA via mlops, --optim adamwqat (NVFP4 QAT), pack --dtype nvfp4
-# muon-optimizer                  --optim muon on torch < 2.9 (torch >= 2.9 uses torch.optim.Muon)
-# pyarrow                        --pt/--sft on .parquet and .arrow files
-# huggingface_hub                 --pt/--sft hf:owner/name, a dataset streamed from the Hub
-# pytest, pytest-xdist            tests (run in parallel by default, -n 0 for serial)
+# pyarrow>=27                   --pt/--sft on .parquet and .arrow files
+# huggingface_hub>=2.8            --pt/--sft hf:owner/name, a dataset streamed from the Hub
+# pytest>=9.2, pytest-xdist>=3.9 tests (run in parallel by default, -n 0 for serial)
