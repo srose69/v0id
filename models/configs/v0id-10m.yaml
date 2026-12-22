@@ -38,14 +38,19 @@ layers:
     loops: 3
 
 # Training settings: defaults for train.py, a flag on the command line wins (device, output folder and data stay flags).
-# 2000 steps x 4 x 4 blocks x 512 tokens is about 800 passes over the 20k tokens of docs/ + README.md: the model learns them by heart.
+# Meant for docs/ + README.md, about 22k tokens: 2000 steps of 32 windows is a few passes over every offset, so the model learns them by heart.
+# A window starts at every token (block_stride 1), so every passage was once the very start of a window and the model can go on from the
+# first words of any paragraph. With a stride of 16 it only went on from the places that are a multiple of 16. Documents are cut at blank
+# lines, so a heading alone is a document of its own and is followed by the end of text: start from the words of a paragraph instead.
+# Validation is paragraphs it never saw: its loss rises while the model memorizes, so pack last.pt, not best.pt.
 train:
   optim: adamwqat           # NVFP4 quantization-aware training
   steps: 2000
   warmup: 100
-  batch_size: 4             # microbatch (blocks)
-  grad_accum: 4             # 16 blocks per optimizer step
-  block_size: 512           # tokens per training block: YaRN's original length, context_len / factor
+  batch_size: 16            # microbatch (windows): a bigger one keeps the GPU busier, about 28% more tokens/s than 4
+  grad_accum: 2             # 32 windows per optimizer step
+  block_size: 512           # tokens per training window: YaRN's original length, context_len / factor
+  block_stride: 1           # a window at every token: the windows overlap almost entirely
   lr: 1.0e-3
   weight_decay: 0.01
   clip: 1.0

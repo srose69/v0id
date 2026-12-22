@@ -127,7 +127,7 @@ A run directory holds `best.pt` (weights only), `last.pt` (with optimizer state)
 total, the **TPP** (tokens per parameter seen over the whole run, the number the Chinchilla rule of thumb talks about) and the planned epochs:
 
 ```
-  budget : 10,342,068 target tokens in the data (1.01 per parameter) | 6,000 steps see 49,150,422 = TPP 4.80 over 4.75 epochs
+  budget : 10,342,068 target tokens per pass over the data (1.01 per parameter) | 6,000 steps see 49,150,422 = TPP 4.80 over 4.75 epochs
 [00:00:07] TRAIN      5/6000  0.1% | epoch 0.00/4.75 | loss 7.6360 | lr 2.50e-05 | grad 0.720 | 10,692 tgt/s | ...
 ```
 

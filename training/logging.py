@@ -40,7 +40,7 @@ class RunLogger:
                      f"  data   : {json.dumps(v['data'])}"]
             if v.get('budget'):
                 b = v['budget']
-                lines.append(f"  budget : {b['train_target_tokens']:,} target tokens in the data ({b['per_parameter']:.2f} per parameter) | "
+                lines.append(f"  budget : {b['train_target_tokens']:,} target tokens per pass over the data ({b['per_parameter']:.2f} per parameter) | "
                              f"{v['steps']:,} steps see {b['planned_target_tokens']:,} = TPP {b['tpp']:.2f} over {b['planned_epochs']:.2f} epochs")
             lines.append(f"  output : {v['output']}")
             if v.get('init'):

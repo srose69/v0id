@@ -49,9 +49,14 @@ def parse_args():
     p.add_argument('--steps', type=int, default=10000)
     p.add_argument('--batch-size', type=int, default=4, help='microbatch')
     p.add_argument('--grad-accum', type=int, default=4)
+    p.add_argument('--context-len', type=int, help='a new context_len for the model (with --init: stretch a trained model; pair it with --rope-factor so that '
+                   'context_len / factor stays the length it was trained at)')
+    p.add_argument('--rope-factor', type=float, help='a new YaRN factor (the model needs rope: {type: yarn}); original_max_len resolves to context_len / factor')
     p.add_argument('--fim-rate', type=float, default=0., help='--pt: share of documents rewritten as fill-in-the-middle (prefix-suffix-middle)')
     p.add_argument('--block-size', type=int, help='--pt window in tokens (default: the length the model is trained at: '
                    'yarn original_max_len, else min(512, context_len))')
+    p.add_argument('--block-stride', type=int, help='--pt: a window every this many tokens (default: --block-size, no overlap). A small stride gives a small corpus '
+                   'many windows, so the model learns the text, not "block number k" (tens of tokens for a corpus of tens of thousands)')
     p.add_argument('--context-tokens', type=int, help='--sft prompt cap in tokens (default: min(384, context_len / 2))')
     p.add_argument('--validation-fraction', type=float, default=.02)
     p.add_argument('--optim', choices=OPTIMIZERS, default='adamw')
@@ -171,6 +176,15 @@ def main():
         tokenizer = D.load_tokenizer(args.tokenizer)
     if config is None:
         config = load_config(args.config)
+    if args.context_len or args.rope_factor:                  # stretch the context: YaRN rescales the positions the model was trained at
+        stretched = config_to_dict(config)
+        if args.rope_factor:
+            if stretched['rope']['type'] != 'yarn':
+                raise ValueError('--rope-factor needs a model with rope: {type: yarn}')
+            stretched['rope'] = {**stretched['rope'], 'factor': args.rope_factor}
+        if args.context_len:
+            stretched['context_len'] = args.context_len
+        config = load_config(stretched)
 
     # ---- data (tokenizer is trained on the training split only)
     trained_len = config.rope.original_max_len if config.rope.type == 'yarn' else min(512, config.context_len)
@@ -181,7 +195,7 @@ def main():
     if stage == 'pt':
         train_texts, val_texts = D.split_documents(D.pt_documents(args.pt, args.tgx), args.validation_fraction)
         tokenizer = tokenizer or D.train_tokenizer(train_texts, args.vocab_size or config.vocab_size)
-        train = D.TokenBlocks(D.encode_stream(train_texts, tokenizer, args.fim_rate, args.seed), block_size)
+        train = D.TokenBlocks(D.encode_stream(train_texts, tokenizer, args.fim_rate, args.seed), block_size, args.block_stride)
         validation = D.TokenBlocks(D.encode_stream(val_texts, tokenizer), block_size)
         test, reply_cap = None, None
     else:
@@ -211,6 +225,9 @@ def main():
     model = build_model(config)
     qat = args.optim == 'adamwqat'
     model.to(device)
+    if init is not None:                                            # the RoPE tables follow the (stretched) config, not the checkpoint
+        own = model.state_dict()
+        init['state'] = {k: own[k] if k.endswith('inv_freq') else v for k, v in init['state'].items()}
     if init is not None and not any('nvfp4_data' in k for k in init['state']):
         model.load_state_dict(init['state'], strict=True)
     if qat:

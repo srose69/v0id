@@ -133,7 +133,7 @@ command line wins (`--config X.yaml --steps 500`). A key that is not a training 
 | `optim` | `--optim` | `adamw` (`muon`, `adamwqat` = NVFP4 QAT) |
 | `steps`, `warmup` | `--steps`, `--warmup` | 10000, 200 |
 | `batch_size`, `grad_accum` | `--batch-size`, `--grad-accum` | 4, 4 (the microbatch and the number of microbatches per optimizer step) |
-| `block_size`, `context_tokens` | `--block-size`, `--context-tokens` | `--pt` window (default: the length the model trains at), `--sft` prompt cap |
+| `block_size`, `block_stride`, `context_tokens` | `--block-size`, `--block-stride`, `--context-tokens` | `--pt` window (default: the length the model trains at), a window every `block_stride` tokens (default: the window size, no overlap; a small stride suits a small corpus), `--sft` prompt cap |
 | `lr`, `muon_lr`, `weight_decay`, `clip`, `qat_scale` | the same | 1e-3 (1e-4 with `--init`), 0.02, 0.01, 1.0, per optimizer |
 | `validation_fraction`, `eval_every`, `eval_examples`, `patience` | the same | 0.02, 250, 256 (0 = all), 8 |
 | `log_every`, `seed`, `threads` | the same | 25, 42, 2 |

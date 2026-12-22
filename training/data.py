@@ -261,26 +261,32 @@ class Examples:
 
 
 class TokenBlocks(Examples):
-    """Consecutive next-token windows of a token stream, including the final short window."""
-    def __init__(self, tokens, block_size):
-        if block_size < 1 or len(tokens) < 2:
-            raise ValueError('need block_size >= 1 and at least two tokens')
-        self.tokens, self.block_size = tokens, block_size
+    """Next-token windows of a token stream, one every `stride` tokens (default: the block size, so they do not overlap), the last one
+    possibly short. A smaller stride gives a small corpus many more windows: the model sees every text at many offsets, so it learns the
+    text and not "block number k"."""
+    def __init__(self, tokens, block_size, stride=None):
+        if block_size < 1 or len(tokens) < 2 or (stride is not None and not 1 <= stride <= block_size):
+            raise ValueError('need block_size >= 1, at least two tokens and a stride from 1 to block_size')
+        self.tokens, self.block_size, self.stride = tokens, block_size, stride or block_size
 
     def __len__(self):
-        return math.ceil((len(self.tokens) - 1) / self.block_size)
+        return math.ceil(max(0, len(self.tokens) - 1 - self.block_size) / self.stride) + 1
 
     def __getitem__(self, index):
-        start = index * self.block_size
+        start = index * self.stride
         return self.tokens[start:start + self.block_size + 1].tolist(), 1
 
     @property
     def description(self):
-        return {'tokens': int(len(self.tokens)), 'blocks': len(self), 'block_size': self.block_size}
+        return {'tokens': int(len(self.tokens)), 'blocks': len(self), 'block_size': self.block_size, **({'stride': self.stride} if self.stride != self.block_size else {})}
 
     @property
     def target_tokens(self):
-        return int(len(self.tokens)) - 1                 # every token but the first is predicted once
+        """What one pass over the windows supervises: every token but the first once, more when the windows overlap."""
+        if self.stride == self.block_size:
+            return int(len(self.tokens)) - 1
+        last = (len(self) - 1) * self.stride
+        return (len(self) - 1) * self.block_size + (len(self.tokens) - 1 - last)
 
 
 class Dialogues(Examples):

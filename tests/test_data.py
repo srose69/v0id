@@ -15,6 +15,22 @@ def message(ident, sender, text, parent=None, **extra):
     return {**row, **extra}
 
 
+def test_overlapping_windows_start_every_stride_and_cover_the_stream():
+    import numpy as np
+    tokens = np.arange(100, dtype=np.uint16)
+    windows = D.TokenBlocks(tokens, 32, stride=8)
+    assert len(windows) == 10 and windows[0][0] == list(range(33)) and windows[1][0][0] == 8      # starts 0, 8, ... 72; the last one is short
+    assert windows[9][0] == list(range(72, 100)) and windows.description['stride'] == 8
+    seen = sorted({t for i in range(len(windows)) for t in windows[i][0]})
+    assert seen == list(range(100))                                                                # every token is in some window
+    assert windows.target_tokens == D.Examples.target_tokens.fget(windows) == 10 * 32 - (32 - 27)    # nine full windows and a last one of 27 targets
+    plain = D.TokenBlocks(tokens, 32)
+    assert len(plain) == 4 and plain.stride == 32 and 'stride' not in plain.description and plain.target_tokens == 99
+    for bad in (0, 33):
+        with pytest.raises(ValueError):
+            D.TokenBlocks(tokens, 32, stride=bad)
+
+
 def test_pretraining_blocks_cover_the_stream_including_the_short_tail():
     blocks = D.TokenBlocks(torch.arange(11).numpy().astype('uint16'), 4)
     assert len(blocks) == 3

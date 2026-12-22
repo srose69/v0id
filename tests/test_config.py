@@ -98,14 +98,14 @@ def test_the_train_section_is_not_part_of_the_model():
 def test_every_shipped_config_has_valid_training_defaults(monkeypatch, path):
     args = train_args(monkeypatch, '--config', path)
     assert 0 <= args.warmup < args.steps and args.lr > 0
-    assert args.batch_size * args.grad_accum == (2 if path.stem == 'v0id-test' else 16)          # blocks per optimizer step
+    assert args.batch_size * args.grad_accum == {'v0id-test': 2, 'v0id-10m': 32}.get(path.stem, 16)          # blocks per optimizer step
     assert args.optim == ('adamwqat' if path.stem in ('v0id-q4', 'v0id-10m') else 'adamw')
 
 
 def test_a_flag_beats_the_yaml_and_the_rest_comes_from_it(monkeypatch):
     args = train_args(monkeypatch, '--config', ROOT / 'models' / 'configs' / 'v0id-10m.yaml', '--steps', 7, '--warmup', 3, '--lr', '2e-3')
     assert (args.steps, args.warmup, args.lr) == (7, 3, 2e-3)
-    assert (args.optim, args.batch_size, args.grad_accum, args.validation_fraction) == ('adamwqat', 4, 4, 0.1)
+    assert (args.optim, args.batch_size, args.grad_accum, args.validation_fraction) == ('adamwqat', 16, 2, 0.1)
 
 
 def test_a_misspelled_training_key_is_an_error_not_a_silent_default(monkeypatch, tmp_path):

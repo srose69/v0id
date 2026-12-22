@@ -81,3 +81,26 @@ def test_sft_says_so_when_no_conversation_fits_the_context(tmp_path):
     done = subprocess.run([sys.executable, str(ROOT / 'train.py'), '--device', 'cpu', '--sft', str(data), '--config', str(config), '--vocab-size', '400',
                            '--steps', '4', '--warmup', '1', '--out', str(tmp_path / 'run')], capture_output=True, text=True, cwd=ROOT)
     assert done.returncode != 0 and 'too few conversations fit the model context (64 tokens)' in done.stderr
+
+
+def test_a_trained_model_can_be_stretched_to_a_longer_context_while_fine_tuning(tmp_path):
+    rng = random.Random(3)
+    corpus = tmp_path / 'corpus.txt'
+    corpus.write_text('\n\n'.join(' '.join(rng.choice(WORDS) for _ in range(rng.randint(15, 40))) for _ in range(120)))
+    rows = [{'messages': [{'role': 'user', 'content': ' '.join(rng.choice(WORDS) for _ in range(3))}, {'role': 'assistant', 'content': 'ok'}]} for _ in range(40)]
+    dialogues = tmp_path / 'sft.jsonl'
+    dialogues.write_text('\n'.join(map(json.dumps, rows)))
+    config = tmp_path / 'tiny.yaml'
+    config.write_text(yaml.safe_dump(config_to_dict(small_config(vocab_size=400))))               # context 64, YaRN factor 2: trained at 32
+    run_train('--pt', corpus, '--config', config, '--block-size', 32, '--vocab-size', 400, '--out', tmp_path / 'pt')
+    before = json.loads((tmp_path / 'pt' / 'config.json').read_text())
+    run_train('--sft', dialogues, '--init', tmp_path / 'pt' / 'best.pt', '--context-len', 256, '--rope-factor', 8, '--out', tmp_path / 'sft')
+    after = json.loads((tmp_path / 'sft' / 'config.json').read_text())
+    assert (before['context_len'], before['rope']['factor'], before['rope']['original_max_len']) == (64, 2.0, 32)
+    assert (after['context_len'], after['rope']['factor'], after['rope']['original_max_len']) == (256, 8.0, 32)      # the trained length is the same
+    frequencies = lambda path: {k: v for k, v in torch.load(path, map_location='cpu', weights_only=False)['state'].items() if k.endswith('inv_freq')}
+    stretched, trained = frequencies(tmp_path / 'sft' / 'last.pt'), frequencies(tmp_path / 'pt' / 'last.pt')
+    assert stretched and all(not torch.equal(stretched[k], trained[k]) for k in stretched)                           # the checkpoint's old table must not win
+    done = subprocess.run([sys.executable, str(ROOT / 'train.py'), '--device', 'cpu', '--pt', str(corpus), '--config', str(ROOT / 'models/configs/v0id-nano.yaml'),
+                           '--rope-factor', '2', '--steps', '2', '--warmup', '1', '--out', str(tmp_path / 'bad')], capture_output=True, text=True, cwd=ROOT)
+    assert done.returncode != 0 and 'rope: {type: yarn}' in done.stderr                                           # nano has plain RoPE
