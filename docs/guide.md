@@ -314,6 +314,37 @@ Measured with Node 24 on the 33M model, fp32: one thread ~1340 tokens/s decode a
 in NVFP4, which is what the download costs. `Model.forward(ids, pos0)` throws a `RangeError` instead of running outside the
 context, and `Model.dispose()` stops the workers.
 
+*The chat box* (`<v0id-chat>`) has a selector for the thinking (`effort` attribute: off, the default, low, high, xhigh). A model that thinks
+streams its reasoning into a block that is open while it thinks and folds when the answer starts; the answer follows, and a tool call the model makes
+is shown as a chip (`get_weather(city: "Paris")`; the page runs no tools). `model.chat(messages, { effort, tools })` takes roles (`system`,
+`user`, `assistant`, `tool`), and `parseReply(text, effort)` from `v0text.js` splits a reply into `reasoning`, `content` and `toolCalls`.
+
+### An OpenAI-compatible server
+
+`python serve.py MODEL.srs [--backend cpp|zig|cuda|go|java] [--host H] [--port P] [--api-key K] [--cors ORIGIN] [--effort E] [--model-name N]`
+puts the model behind HTTP, standard library only. It loads the bundle the way `chat.py` does (same kernels, same cache), so every backend that runs on a
+PC works, and on the same bundle they answer alike at temperature 0.
+
+| | |
+|---|---|
+| `GET /v1/models`, `/v1/models/{id}` | one model: the name of the bundle (`--model-name`), `context_length` |
+| `POST /v1/chat/completions` | `messages` (roles system, developer, user, assistant with `tool_calls` and `reasoning_content`, tool; content a string or text parts), `tools`, `tool_choice: "none"`, `reasoning_effort` (none, minimal, low, medium, high, xhigh) or `chat_template_kwargs.enable_thinking`, `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `seed`, `stop` (up to 4), `stream`, `stream_options.include_usage` |
+| `POST /v1/completions` | raw continuation of `prompt` (a string), the same sampling parameters; no template, no BOS |
+| `GET /health` | `{"status": "ok"}`, needs no key |
+
+The reply has the OpenAI shape: `choices[0].message` with `content`, `reasoning_content` when the model thought, `tool_calls` (`id`, `function.name`,
+`function.arguments` as a JSON string) and `finish_reason` `stop`, `length` or `tool_calls`; `usage` counts the prompt and the generated tokens. A stream
+sends `chat.completion.chunk` events: a role, then `reasoning_content` and `content` deltas as they are written, the `tool_calls` after the answer, the
+finish reason, a usage chunk if asked for, `data: [DONE]`. Without `reasoning_effort` a request gets the server's `--effort` (default `off`: the
+prompt closes the thinking, the model answers at once). Errors are `{"error": {"message", "type", "param", "code"}}` with 400 (a bad request, an image
+or audio part, `n` other than 1), 401 (a wrong key), 404 (an unknown path, `/v1/embeddings`), 413, 500.
+
+What to know. The server answers **one request at a time** (one model, one KV cache): requests queue, and a conversation that continues the last one
+reuses its cache, so a chat with a growing history is fast. `max_tokens` above half of the context is cut to half of it, and the oldest messages that do not
+fit next to the reply are dropped. **It listens on every interface by default**, to be reachable from other machines, and without `--api-key` anyone who can
+reach the port can use the model: the start-up says so. `--cors ORIGIN` lets a browser page of that origin call it (off by default, so that no
+page can reach a server on your network through your browser). There is no TLS: put a reverse proxy in front for the internet.
+
 ## 6. Numbers and limits
 
 33M model, i5-14600KF (cpp and zig, 8 threads): decode ~4600 tokens/s, prefill ~30k tokens/s; one thread:

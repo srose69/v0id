@@ -224,6 +224,7 @@ python train.py --sft result.json --tgx --tgx-target user123 user456 --init runs
 python pack.py runs/sft/best.pt -o model.srs        # --dtype fp16 | nvfp4 | auto
 python chat.py model.srs                            # --backend cpp|zig|cuda, --message, --prompt, --bench
 python chat.py model.srs --export dist/             # libv0id.so + weights.bin + v0id.h
+python serve.py model.srs --port 8000               # an OpenAI-compatible API on http://0.0.0.0:8000/v1 (--backend cpp|zig|cuda|go)
 ```
 
 ## On a feature phone
@@ -314,10 +315,24 @@ python chat.py model.srs --backend wasm --export site/model     # v0id.wasm, wei
 
 The weights are fetched once and used in place from the WebAssembly memory; the tokenizer, the chat prompt and the sampler are
 plain JavaScript (`v0text.js`), so the page needs nothing else. For your own interface use `loadModel(url)` from `v0id.js`:
-`const m = await loadModel('/model/'); await m.chat([{ text: 'hello' }], { onText })`. `python serve.py` in the export folder serves it with the two headers that let a page share memory between threads
+`const m = await loadModel('/model/'); await m.chat([{ text: 'hello' }], { onText, effort: 'off' })`. The box has a selector for how much the model thinks before it answers
+(`effort` attribute: off, low, high, xhigh): the thinking shows live in a block that folds when the answer starts, and a tool call is shown as a chip. `python serve.py` in the export folder serves it with the two headers that let a page share memory between threads
 (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`); with them the model runs on up to 8
 Web Workers (about 2.7× the decode speed of one thread), without them, on any static server, it quietly stays on one. `node cli.mjs FOLDER --message "hello"` runs the same code
 without a browser.
+
+## An OpenAI-compatible server
+
+```bash
+python serve.py model.srs --port 8000 --api-key SECRET         # --backend cpp (default) | zig | cuda | go; --effort high to let it think by default
+curl localhost:8000/v1/chat/completions -H 'Authorization: Bearer SECRET' -H 'Content-Type: application/json' \
+     -d '{"messages": [{"role": "user", "content": "hello"}], "stream": true}'
+```
+
+`/v1/chat/completions` (streaming too), `/v1/completions`, `/v1/models`, `/health`. Any OpenAI client works with `base_url="http://HOST:8000/v1"`:
+tools in, `tool_calls` out, the thinking as `reasoning_content`, `reasoning_effort`, stop strings, `include_usage`. It listens on every interface by
+default, which is what makes it reachable from other machines: set `--api-key` (or `$V0ID_API_KEY`), or `--host 127.0.0.1` for this machine only. Details and limits (one
+request at a time, no images) are in [docs/guide.md](docs/guide.md). Not to be confused with the `serve.py` in a web export, a static file server.
 
 ## Embedding the exported model
 
@@ -397,7 +412,7 @@ tests/          pytest: every backend against the PyTorch model
 docs/           guide.md, config.md
 ```
 
-Tests: `pytest` (300 tests, a few minutes: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --midlet`** runs the 4 that build a Java ME MIDlet (ProGuard, tools from Maven Central) or run it in MicroEmulator on virtual displays, in one process, and the default run leaves them out; **`pytest --changed`** runs
+Tests: `pytest` (329 tests, about a minute: they run on 4 workers through pytest-xdist, `-n 0` for one process); **`pytest --midlet`** runs the 4 that build a Java ME MIDlet (ProGuard, tools from Maven Central) or run it in MicroEmulator on virtual displays, in one process, and the default run leaves them out; **`pytest --changed`** runs
 only what the files you touched need (`--changed origin/main` before a pull request; rules in `tests/changed.py`, so a change to `primitives/go`
 is a few seconds of Go tests, a change to `text/js` the JavaScript ones; shared code runs everything, docs nothing); with
 `CUDA_VISIBLE_DEVICES=<gpu>` also the CUDA backend and NVFP4 QAT (needs mlops-optimizers and nvfp4effma). Every backend is

@@ -44,6 +44,7 @@ RULES = [
     (r'^primitives/cuda/|^dynamik/cuda\.py$', [backend('cuda')]),
     (r'^primitives/go/|^dynamik/go\.py$', [backend('go')]),
     (r'^text/go/', [name('test_go_text')]),
+    (r'^serve\.py$', [file('tests/test_serve.py')]),
     (r'^primitives/php/|^dynamik/php\.py$', [backend('php')]),
     (r'^primitives/java|^dynamik/java(me)?\.py$|^dynamik/tokbin\.py$', [backend('java'), backend('javame'), backend('javashards'), name('test_java_text')]),
     (r'^text/java/v0text/', [name('test_java_text'), file('tests/test_java.py')]),

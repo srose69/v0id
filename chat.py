@@ -68,7 +68,8 @@ class Streamer:
         return self.tokenizer.decode(self.ids[self.prefix:], skip_special_tokens=False)[len(old):]
 
 
-def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng, on_text=None):
+def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng, on_text=None, stop_check=None):
+    """stop_check: called before every token; returning True ends the generation (stop_reason 'stop')."""
     banned = C.banned_ids()
     start = time.perf_counter()
     logits, reused = session.prefill(prompt)
@@ -77,6 +78,9 @@ def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng
     start = time.perf_counter()
     try:
         for step in range(max_new):
+            if stop_check and stop_check():
+                reason = 'stop'
+                break
             if not np.isfinite(logits).all():
                 raise FloatingPointError('nonfinite generation logits')
             token = sample(logits, banned, temperature, top_p, top_k, rng)
