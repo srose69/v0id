@@ -49,6 +49,7 @@ def parse_args():
     p.add_argument('--steps', type=int, default=10000)
     p.add_argument('--batch-size', type=int, default=4, help='microbatch')
     p.add_argument('--grad-accum', type=int, default=4)
+    p.add_argument('--fim-rate', type=float, default=0., help='--pt: share of documents rewritten as fill-in-the-middle (prefix-suffix-middle)')
     p.add_argument('--block-size', type=int, help='--pt window in tokens (default: the length the model is trained at: '
                    'yarn original_max_len, else min(512, context_len))')
     p.add_argument('--context-tokens', type=int, help='--sft prompt cap in tokens (default: min(384, context_len / 2))')
@@ -105,7 +106,7 @@ def sequence_loss(logits, labels, reduction='mean'):
 
 def backward_microbatches(model, dataset, microbatches, device):
     """Accumulate the exact supervised-token mean, not a mean of unequal batch means."""
-    total = sum(len(dataset[i][0]) - dataset[i][1] for batch in microbatches for i in batch)
+    total = sum(D.target_count(*dataset[i]) for batch in microbatches for i in batch)
     loss_sum = torch.zeros((), device=device)
     for batch in microbatches:
         examples = [dataset[i] for i in batch]
@@ -113,7 +114,7 @@ def backward_microbatches(model, dataset, microbatches, device):
         loss = sequence_loss(model(inputs, valid), labels)
         if not torch.isfinite(loss).item():
             raise FloatingPointError('nonfinite loss')
-        tokens = sum(len(ids) - n for ids, n in examples)
+        tokens = sum(D.target_count(ids, n) for ids, n in examples)
         (loss * (tokens / total)).backward()
         loss_sum += loss.detach() * tokens
     return loss_sum, total
@@ -180,19 +181,19 @@ def main():
     if stage == 'pt':
         train_texts, val_texts = D.split_documents(D.pt_documents(args.pt, args.tgx), args.validation_fraction)
         tokenizer = tokenizer or D.train_tokenizer(train_texts, args.vocab_size or config.vocab_size)
-        train, validation = (D.TokenBlocks(D.encode_stream(t, tokenizer), block_size)
-                             for t in (train_texts, val_texts))
+        train = D.TokenBlocks(D.encode_stream(train_texts, tokenizer, args.fim_rate, args.seed), block_size)
+        validation = D.TokenBlocks(D.encode_stream(val_texts, tokenizer), block_size)
         test, reply_cap = None, None
     else:
         rows = D.sft_dialogues(args.sft, args.tgx, args.tgx_target, args.tgx_context, args.tgx_top)
         train_rows, val_rows, test_rows = D.split_dialogues(rows)
         tokenizer = tokenizer or D.train_tokenizer(D.message_texts(train_rows), args.vocab_size or config.vocab_size)
-        train, validation, test = (D.encode_dialogues(r, tokenizer, context_cap)
+        train, validation, test = (D.encode_dialogues(r, tokenizer, config.context_len)       # whole conversations, cut at the context
                                    for r in (train_rows, val_rows, test_rows))
-        reply_cap = max(len(r) for ds in (train, validation, test) for _, r in ds.rows)
-        if context_cap + reply_cap > config.context_len:
-            raise ValueError(f'prompt cap {context_cap} + longest reply {reply_cap} exceed context_len {config.context_len}; '
-                             'lower --context-tokens or raise context_len')
+        if not len(train) or not len(validation):
+            raise ValueError(f'too few conversations fit the model context ({config.context_len} tokens): {len(train)} for training, {len(validation)} '
+                             'for validation. The system turn and the first reply need room: raise context_len or shorten the data')
+        reply_cap = min(max(ds.longest_reply for ds in (train, validation, test) if len(ds)), config.context_len - context_cap)
     if tokenizer.get_vocab_size() != config.vocab_size:
         if init is not None:
             raise ValueError('checkpoint vocabulary and tokenizer sizes differ')
@@ -223,13 +224,17 @@ def main():
                                 muon_lr=args.muon_lr)
     parameters = sum(p.numel() for p in model.parameters())
     started = time.monotonic()
+    unique = train.target_tokens                                    # supervised tokens in one pass over the training data
+    planned_epochs = args.steps * args.batch_size * args.grad_accum / len(train)
+    budget = {'train_target_tokens': unique, 'per_parameter': unique / parameters, 'planned_epochs': planned_epochs,
+              'planned_target_tokens': round(unique * planned_epochs), 'tpp': unique * planned_epochs / parameters}
     log('start', stage=stage, model=config.name, parameters=parameters, device=str(device),
         optimizer=args.optim, qat=qat, steps=args.steps, batch_size=args.batch_size,
         grad_accum=args.grad_accum, lr=args.lr, warmup=args.warmup, patience=args.patience,
         data={'train': train.description, 'validation': validation.description},
-        output=str(output), init=str(args.init) if args.init else None)
+        output=str(output), init=str(args.init) if args.init else None, budget=budget)
 
-    best_nll, best_step, stale, step, seen = None, 0, 0, 0, 0
+    best_nll, best_step, stale, step, seen, samples = None, 0, 0, 0, 0, 0
     stop = False
 
     def request_stop(signum, frame):
@@ -263,6 +268,7 @@ def main():
             if position >= len(batches):
                 batches, position = D.shuffled_batches(train, args.batch_size, rng, bucket), 0
             micro.append(batches[position])
+            samples += len(batches[position])
             position += 1
         model.train()
         factor = learning_rate_factor(step, args.steps, args.warmup)
@@ -276,7 +282,7 @@ def main():
         token_sum += tokens
         seen += tokens
         if step % args.log_every == 0 or step == args.steps or stop:
-            log('train', step=step, nll=(loss_sum / token_sum).item(),
+            log('train', step=step, epoch=samples / len(train), nll=(loss_sum / token_sum).item(),
                 lr=args.lr * factor, grad_norm=grad_norm.item(), seen_tokens=seen,
                 tokens_per_second=token_sum / (time.monotonic() - interval_start),
                 seconds=time.monotonic() - started,

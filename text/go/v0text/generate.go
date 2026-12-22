@@ -34,7 +34,7 @@ func Generate(tok *Tokenizer, forward Forward, vocab, contextLen, chunk int, pro
 		if id < 0 {
 			return generated, "", errors.New("v0text: no token can be sampled (non-finite logits)")
 		}
-		if id == EOS {
+		if id == ImEnd || id == Endoftext {
 			reason = "eos"
 			break
 		}

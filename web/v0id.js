@@ -5,7 +5,7 @@
 //   import { loadModel } from './v0id.js';
 //   const model = await loadModel('./model/');                 // a folder with model.json, v0id.wasm, weights.bin, tokenizer.json
 //   const { text } = await model.chat([{ text: 'hello' }], { onText: (s) => out.append(s) });
-import { Tokenizer, Rng, generate } from './v0text.js';
+import { Tokenizer, Rng, generate, ENDOFTEXT } from './v0text.js';
 
 const STACK = 1 << 20;      // each worker needs a stack of its own inside the shared memory
 const SPIN = 400000;        // how long a worker polls before it sleeps in Atomics.wait (tokens come back to back)
@@ -56,15 +56,21 @@ export class Model {
     return { ids, reason, text: this.tokenizer.decode(ids) };
   }
 
-  // messages: [{ assistant: false, text }, ...] ending with a user message (older ones are dropped to fit maxContext).
+  // messages: [{ role, text, reasoning?, calls? }, ...] ending with a user or tool message; the role is 'system', 'user' (the default),
+  // 'assistant' or 'tool' ({ assistant: true } still means the assistant). Older messages are dropped to fit maxContext.
+  // options: effort ('xhigh', 'high' (default), 'low', 'off': with off the thinking is closed before the model starts, so the reply is
+  // the answer only), tools (the text of the tool schemas, one JSON object and a newline each), maxContext and what run() takes.
+  // A reply with thinking reads "reasoning</think>answer"; with calls, <tool_call> and </tool_call> are in the text (see parseReply).
   chat(messages, options = {}) {
-    const prompt = this.tokenizer.chatPrompt(messages.map((m) => ({ assistant: !!m.assistant, text: m.text })), options.maxContext ?? Math.min(384, this.contextLen >> 1));
+    const prompt = this.tokenizer.chatPrompt(messages.map((m) => ({ ...m, role: m.role ?? (m.assistant ? 'assistant' : 'user') })),
+      options.maxContext ?? Math.min(384, this.contextLen >> 1), { effort: options.effort ?? 'high', tools: options.tools ?? null });
     return this.run(prompt, options);
   }
 
-  // Raw continuation of a text (for models that were not trained as chats).
+  // Raw continuation of a text (no template, no BOS: the first token is the first token of the text).
   complete(text, options = {}) {
-    return this.run([2, ...this.tokenizer.encode(text)], options);
+    const ids = this.tokenizer.encode(text);
+    return this.run(ids.length ? ids : [ENDOFTEXT], options);
   }
 }
 

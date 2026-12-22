@@ -87,6 +87,8 @@ func main() {
 	weights := flag.String("weights", "weights.bin", "the weight blob")
 	tokenizer := flag.String("tokenizer", "tokenizer.json", "the tokenizer")
 	message := flag.String("message", "", "one user message (chat models)")
+	system := flag.String("system", "", "a system message (chat models)")
+	effort := flag.String("effort", "high", "reasoning effort: xhigh, high, low or off (off closes the thinking before the model starts)")
 	prompt := flag.String("prompt", "", "raw text to continue")
 	tokens := flag.Int("tokens", 120, "tokens to generate")
 	temperature := flag.Float64("temperature", 0.8, "0 = greedy")
@@ -110,12 +112,18 @@ func main() {
 	var start []int32
 	switch {
 	case *message != "":
-		start, err = tok.ChatPrompt([]v0text.Message{{Text: *message}}, min(384, v0id.ContextLen/2))
+		level, err := v0text.ParseEffort(*effort)
+		check(err)
+		var messages []v0text.Message
+		if *system != "" {
+			messages = append(messages, v0text.Message{Role: v0text.RoleSystem, Text: *system})
+		}
+		messages = append(messages, v0text.Message{Role: v0text.RoleUser, Text: *message})
+		start, err = tok.ChatPrompt(messages, min(384, v0id.ContextLen/2), v0text.ChatOptions{Effort: level})
 		check(err)
 	case *prompt != "":
-		body, err := tok.Encode(*prompt)
+		start, err = tok.Encode(*prompt) // raw text: no BOS, the first token is the first token of the text
 		check(err)
-		start = append([]int32{v0text.BOS}, body...)
 	default:
 		fmt.Fprintln(os.Stderr, "give -message or -prompt")
 		os.Exit(2)

@@ -137,6 +137,7 @@ command line wins (`--config X.yaml --steps 500`). A key that is not a training 
 | `lr`, `muon_lr`, `weight_decay`, `clip`, `qat_scale` | the same | 1e-3 (1e-4 with `--init`), 0.02, 0.01, 1.0, per optimizer |
 | `validation_fraction`, `eval_every`, `eval_examples`, `patience` | the same | 0.02, 250, 256 (0 = all), 8 |
 | `log_every`, `seed`, `threads` | the same | 25, 42, 2 |
+| `fim_rate` | `--fim-rate` | 0 (`--pt`: the share of documents rewritten as fill-in-the-middle) |
 
 The device, the output folder, the data, `--init`, `--tokenizer` and `--vocab-size` stay flags: they belong to a machine or a run, not to a model.
 Every shipped config has a section. Only `v0id-10m` and `v0id-pocket` have been run with theirs; the others are starting points (the defaults written out,

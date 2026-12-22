@@ -1,13 +1,13 @@
-/* v0id text layer: byte-level BPE tokenizer (a Hugging Face tokenizer.json), the chat prompt format,
- * a streaming detokenizer and the sampler. Plain C99, no dependencies, no allocation after v0t_load
- * except in v0t_sample with a top_k above V0T_SMALL_K.
+/* v0id text layer: byte-level BPE tokenizer (a Hugging Face tokenizer.json), the chat prompt format (Qwen4's ChatML: see
+ * training/chatml.py), a streaming detokenizer and the sampler. Plain C99, no dependencies, no allocation after v0t_load
+ * except in v0t_sample with a top_k above V0T_SMALL_K and in v0t_chat_prompt.
  *
  * Together with libv0id (forward pass + KV cache) this is a complete embeddable model:
  *
  *   tok = v0t_load(json, len);
- *   n = v0t_chat_prompt(tok, messages, count, 384, ids, cap);
+ *   n = v0t_chat_prompt(tok, messages, count, V0T_EFFORT_HIGH, NULL, 0, 384, ids, cap);
  *   v0id_forward(ctx, ids, n, 0, 1, logits);
- *   loop: id = v0t_sample(logits, V, ...); if (id == V0T_EOS) break;
+ *   loop: id = v0t_sample(logits, V, ...); if (id == V0T_IM_END || id == V0T_ENDOFTEXT) break;
  *         k = v0t_stream_push(tok, &st, id, text, sizeof text); v0id_forward(ctx, &id, 1, pos++, 1, logits);
  */
 #ifndef V0ID_TEXT_H
@@ -20,8 +20,58 @@
 extern "C" {
 #endif
 
-/* Special tokens, always ids 0..6. */
-enum { V0T_PAD, V0T_UNK, V0T_BOS, V0T_SEP, V0T_EOS, V0T_USER, V0T_ASSISTANT, V0T_SPECIALS };
+/* The special tokens (ids 0..V0T_SPECIALS-1, those of Qwen4), the roles, the reasoning efforts and the pieces of the chat format. */
+/* BEGIN GENERATED specials (text/gen_specials.py from training/chatml.py, do not edit) */
+enum {
+    V0T_ENDOFTEXT = 0,
+    V0T_IM_START = 1,
+    V0T_IM_END = 2,
+    V0T_OBJECT_REF_START = 3,
+    V0T_OBJECT_REF_END = 4,
+    V0T_BOX_START = 5,
+    V0T_BOX_END = 6,
+    V0T_QUAD_START = 7,
+    V0T_QUAD_END = 8,
+    V0T_VISION_START = 9,
+    V0T_VISION_END = 10,
+    V0T_VISION_PAD = 11,
+    V0T_IMAGE_PAD = 12,
+    V0T_VIDEO_PAD = 13,
+    V0T_TOOL_CALL = 14,
+    V0T_END_TOOL_CALL = 15,
+    V0T_FIM_PREFIX = 16,
+    V0T_FIM_MIDDLE = 17,
+    V0T_FIM_SUFFIX = 18,
+    V0T_FIM_PAD = 19,
+    V0T_REPO_NAME = 20,
+    V0T_FILE_SEP = 21,
+    V0T_TOOL_RESPONSE = 22,
+    V0T_END_TOOL_RESPONSE = 23,
+    V0T_THINK = 24,
+    V0T_END_THINK = 25,
+    V0T_AUDIO_START = 26,
+    V0T_AUDIO_END = 27,
+    V0T_TTS_PAD = 28,
+    V0T_TTS_TEXT_BOS = 29,
+    V0T_TTS_TEXT_EOD = 30,
+    V0T_TTS_TEXT_BOS_SINGLE = 31,
+    V0T_AUDIO_PAD = 32,
+    V0T_SPECIALS = 33
+};
+enum { V0T_PAD = V0T_ENDOFTEXT, V0T_EOS = V0T_IM_END };
+enum { V0T_ROLE_SYSTEM = 0, V0T_ROLE_USER = 1, V0T_ROLE_ASSISTANT = 2, V0T_ROLE_TOOL = 3 };
+enum { V0T_EFFORT_XHIGH = 0, V0T_EFFORT_HIGH = 1, V0T_EFFORT_LOW = 2, V0T_EFFORT_OFF = 3 };
+#define V0T_N_BANNED 27
+static const int32_t V0T_BANNED[V0T_N_BANNED] = {1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 32};
+#define V0T_FMT_SYSTEM "system\nReasoning effort is set to "
+#define V0T_FMT_ASSISTANT "assistant\n"
+#define V0T_FMT_TOOL "tool\n"
+#define V0T_FMT_NEWLINE "\n"
+#define V0T_FMT_TOOLS_HEAD "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+#define V0T_FMT_TOOLS_MID "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+#define V0T_FMT_TOOLS_EXAMPLE "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+#define V0T_EFFORTS {"xhigh", "high", "low", "off"}
+/* END GENERATED specials */
 
 typedef struct v0t_tokenizer v0t_tokenizer;
 
@@ -36,20 +86,31 @@ int v0t_max_token_bytes(const v0t_tokenizer* tok);
  * (more than cap means the output was cut), or -1 on invalid UTF-8. */
 int v0t_encode(const v0t_tokenizer* tok, const char* text, size_t len, int32_t* out, int cap);
 
-/* ids -> UTF-8 bytes, special tokens skipped, no terminator. Returns the byte count (more than cap means cut). */
+/* ids -> UTF-8 bytes, no terminator; a special token is written as its spelling ("<think>"). Returns the byte count (more than cap means cut). */
 size_t v0t_decode(const v0t_tokenizer* tok, const int32_t* ids, int n, char* out, size_t cap);
 
-/* BOS (ROLE text SEP)* ASSISTANT for a conversation that ends with a user message; when the cap is hit the
- * newest messages are kept. Returns the id count, or a negative v0t_error. */
+/* The ids that make the model answer a conversation that ends with a user or tool message:
+ *   <|im_start|>system\nReasoning effort is set to E.[tools]<|im_end|>\n  then every message as <|im_start|>ROLE\n...<|im_end|>\n,
+ *   then <|im_start|>assistant\n<think> (and </think> when the effort is off).
+ * An assistant message carries its thinking (`reasoning`, may be NULL) and its tool calls as finished text bodies
+ * (training/chatml.py format_tool_call: "\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n"). `tools` is the text of the tool
+ * schemas (one JSON object per line, each followed by a newline) or NULL. Text is plain: it never becomes a control token. The newest
+ * messages that fit max_context_tokens are kept (the newest one is cut from the left if it alone is too long).
+ * Returns the id count, or a negative v0t_error. */
 typedef struct {
-    int role;               /* 0 user, 1 assistant */
-    const char* text;       /* UTF-8, not empty after trimming */
+    int role;                       /* V0T_ROLE_SYSTEM / USER / ASSISTANT / TOOL */
+    const char* text;               /* UTF-8 */
     size_t len;
+    const char* reasoning;          /* assistant only, or NULL */
+    size_t reasoning_len;
+    int n_calls;                    /* assistant only */
+    const char* const* calls;       /* n_calls text bodies */
+    const size_t* call_lens;
 } v0t_message;
 
 enum { V0T_E_ARGS = -1, V0T_E_UTF8 = -2, V0T_E_CAP = -3, V0T_E_ROLE = -4, V0T_E_EMPTY = -5 };
-int v0t_chat_prompt(const v0t_tokenizer* tok, const v0t_message* messages, int count, int max_context_tokens,
-                    int32_t* out, int cap);
+int v0t_chat_prompt(const v0t_tokenizer* tok, const v0t_message* messages, int count, int effort, const char* tools, size_t tools_len,
+                    int max_context_tokens, int32_t* out, int cap);
 
 /* Incremental detokenizer: emits only complete UTF-8 characters. */
 typedef struct {
@@ -57,7 +118,7 @@ typedef struct {
     int n;
 } v0t_stream;
 /* Appends the token's bytes; writes the complete characters now available to out (cap >= max_token_bytes + 4).
- * Returns the byte count. Special tokens add nothing. */
+ * Returns the byte count. */
 size_t v0t_stream_push(const v0t_tokenizer* tok, v0t_stream* st, int32_t id, char* out, size_t cap);
 /* The unfinished tail as U+FFFD, 0 or 3 bytes. */
 size_t v0t_stream_flush(v0t_stream* st, char* out, size_t cap);
@@ -80,7 +141,7 @@ typedef struct {
 /* Next token from the logits: banned ids are excluded, temperature, then top-k, then top-p, then a draw.
  * Ties are ordered by id. Returns -1 if nothing can be chosen (all banned or non-finite logits). */
 int v0t_sample(const float* logits, int n, const int32_t* banned, int n_banned, v0t_sampling cfg, v0t_rng* rng);
-/* The ids a chat model must never emit: every special token but <eos>. */
+/* The ids a model must never emit: every special token but <|im_end|>, <|endoftext|>, <think>, </think>, <tool_call>, </tool_call>. */
 int v0t_default_banned(int32_t* out);
 
 #ifdef __cplusplus

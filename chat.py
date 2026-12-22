@@ -24,36 +24,13 @@ from dynamik import BACKENDS, create
 from dynamik.bundle import as_namespace, load_bundle
 from dynamik.session import ContextFull
 from models.config import config_from_dict
+from training import chatml as C
 
-SPECIAL_TOKENS = ['<pad>', '<unk>', '<bos>', '<sep>', '<eos>', '<user>', '<assistant>']
-PAD, UNK, BOS, SEP, EOS, USER, ASSISTANT = range(7)
-
-
-def encode_prompt(messages, tokenizer, max_context_tokens):
-    """BOS (ROLE text SEP)* ASSISTANT, newest messages kept when the cap is hit."""
-    if not messages or messages[-1]['role'] != 'user':
-        raise ValueError('context must end with a user message')
-    segments, remaining = [], max_context_tokens - 2
-    for message in reversed(messages):
-        role = message['role']
-        if role not in ('user', 'assistant') or not message['content'].strip():
-            raise ValueError('messages need role user/assistant and non-empty text')
-        content = tokenizer.encode(message['content'], add_special_tokens=False).ids
-        if len(content) + 2 > remaining:
-            if segments:
-                break
-            content = content[-(remaining - 2):]
-            while content:
-                decoded = tokenizer.decode(content)
-                if '�' not in decoded or '�' in message['content']:
-                    break
-                content = content[1:]
-        segments.append([USER if role == 'user' else ASSISTANT] + content + [SEP])
-        remaining -= len(segments[-1])
-    prompt = [BOS]
-    for segment in reversed(segments):
-        prompt.extend(segment)
-    return prompt + [ASSISTANT]
+def encode_prompt(messages, tokenizer, cap, tools=None, effort='high', system=None):
+    """The ids that make the model answer `messages` (see training/chatml.py); `tools` is a list of function schemas."""
+    if system:
+        messages = [{'role': 'system', 'content': system}] + list(messages)
+    return C.chat_prompt(messages, tokenizer, cap, C.format_tool_specs(tools) if tools else None, effort)
 
 
 def sample(logits, banned, temperature, top_p, top_k, rng):
@@ -79,20 +56,20 @@ class Streamer:
 
     def push(self, token):
         self.ids.append(token)
-        old = self.tokenizer.decode(self.ids[self.prefix:self.read])
-        new = self.tokenizer.decode(self.ids[self.prefix:])
+        old = self.tokenizer.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
+        new = self.tokenizer.decode(self.ids[self.prefix:], skip_special_tokens=False)
         if len(new) > len(old) and not new.endswith('�'):
             self.prefix, self.read = self.read, len(self.ids)
             return new[len(old):]
         return ''
 
     def flush(self):
-        old = self.tokenizer.decode(self.ids[self.prefix:self.read])
-        return self.tokenizer.decode(self.ids[self.prefix:])[len(old):]
+        old = self.tokenizer.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
+        return self.tokenizer.decode(self.ids[self.prefix:], skip_special_tokens=False)[len(old):]
 
 
 def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng, on_text=None):
-    banned = [i for i in range(len(SPECIAL_TOKENS)) if i != EOS]
+    banned = C.banned_ids()
     start = time.perf_counter()
     logits, reused = session.prefill(prompt)
     prefill_s = time.perf_counter() - start
@@ -103,7 +80,7 @@ def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng
             if not np.isfinite(logits).all():
                 raise FloatingPointError('nonfinite generation logits')
             token = sample(logits, banned, temperature, top_p, top_k, rng)
-            if token == EOS:
+            if token in C.STOP:
                 reason = 'eos'
                 break
             generated.append(token)
@@ -117,7 +94,7 @@ def generate(session, tokenizer, prompt, max_new, temperature, top_p, top_k, rng
     if on_text and (tail := stream.flush()):
         on_text(tail)
     decode_s = time.perf_counter() - start
-    return {'reply': tokenizer.decode(generated), 'token_ids': generated, 'stop_reason': reason,
+    return {'reply': tokenizer.decode(generated, skip_special_tokens=False), 'token_ids': generated, 'stop_reason': reason,
             'prompt_tokens': len(prompt), 'reused_tokens': reused, 'prefill_ms': prefill_s * 1e3,
             'decode_ms': decode_s * 1e3, 'decode_tok_s': len(generated) / decode_s if decode_s else 0.}
 
@@ -137,6 +114,9 @@ def main():
     parser.add_argument('--shards', type=int, default=2, help='javashards: split the model into up to this many shards')
     parser.add_argument('--provision', action='store_true', help='javashards export: keep the weights out of the JARs, send them over the network once')
     parser.add_argument('--rebuild', action='store_true', help='regenerate and recompile the kernels')
+    parser.add_argument('--system', help='a system message (chat models)')
+    parser.add_argument('--effort', choices=C.EFFORTS, default='high', help='reasoning effort: `off` closes the thinking before the model starts (chat models)')
+    parser.add_argument('--tools', metavar='FILE.json', help='a JSON list of function schemas for the system turn (chat models)')
     parser.add_argument('--tokens', type=int)
     parser.add_argument('--temperature', type=float, default=.8)
     parser.add_argument('--top-p', type=float, default=.9)
@@ -180,7 +160,7 @@ def main():
     if args.bench:
         for n in (64, 256):
             session.reset()
-            prompt = [BOS] + [int(t) for t in rng.integers(7, cfg.vocab_size, n - 1)]
+            prompt = [C.ENDOFTEXT] + [int(t) for t in rng.integers(len(C.SPECIAL_TOKENS), cfg.vocab_size, n - 1)]
             r = generate(session, tokenizer, prompt, 64, 0., 1., 0, rng)
             print(f'prompt {n:4d}: prefill {r["prefill_ms"]:7.1f} ms ({n / r["prefill_ms"] * 1e3:7.0f} tok/s)'
                   f' | decode {r["decode_tok_s"]:7.1f} tok/s ({r["decode_ms"] / max(1, len(r["token_ids"])):.2f} ms/tok)')
@@ -189,6 +169,8 @@ def main():
     def one_shot(prompt):
         result = generate(session, tokenizer, prompt, limit, args.temperature, args.top_p, args.top_k, rng,
                           None if args.json else lambda s: print(s, end='', flush=True))
+        if chat and args.json:
+            result['parsed'] = C.parse_reply(result['token_ids'], tokenizer, args.effort)
         print(json.dumps(result, ensure_ascii=False) if args.json else '')
         if args.stats:
             print(f'[prompt {result["prompt_tokens"]} (reused {result["reused_tokens"]}) | prefill '
@@ -196,13 +178,15 @@ def main():
                   f'{result["decode_tok_s"]:.1f} tok/s | {result["stop_reason"]}]', file=sys.stderr)
         return result
 
-    raw = lambda text: [BOS] + tokenizer.encode(text, add_special_tokens=False).ids
+    tools = json.load(open(args.tools, encoding='utf-8')) if args.tools else None
+    prompt_for = lambda messages: encode_prompt(messages, tokenizer, context_cap, tools, args.effort, args.system)
+    raw = lambda text: tokenizer.encode(text, add_special_tokens=False).ids or [C.ENDOFTEXT]
     if args.message or args.messages_file:
         if not chat:
             parser.error('not an SFT model; use --prompt for raw continuation')
         messages = (json.loads(open(args.messages_file, encoding='utf-8').read())
                     if args.messages_file else [{'role': 'user', 'content': args.message}])
-        one_shot(encode_prompt(messages, tokenizer, context_cap))
+        one_shot(prompt_for(messages))
     elif args.prompt is not None:
         one_shot(raw(args.prompt))
     else:
@@ -220,8 +204,9 @@ def main():
                 continue
             if chat:
                 history.append({'role': 'user', 'content': line})
-                history.append({'role': 'assistant', 'content': one_shot(
-                    encode_prompt(history, tokenizer, context_cap))['reply']})
+                result = one_shot(prompt_for(history))
+                history.append({'role': 'assistant', **{k: v for k, v in C.parse_reply(result['token_ids'], tokenizer, args.effort).items()
+                                                        if k in ('content', 'reasoning', 'tool_calls')}})
             else:
                 one_shot(raw(line))
 

@@ -2,13 +2,19 @@
 // tokenizer.json, the chat prompt format, a streaming detokenizer, the sampler and the generation loop. It behaves
 // like text/c/v0id_text.c, text/go and the Python training code.
 
-export const PAD = 0, UNK = 1, BOS = 2, SEP = 3, EOS = 4, USER = 5, ASSISTANT = 6, SPECIALS = 7;
+// BEGIN GENERATED specials (text/gen_specials.py from training/chatml.py, do not edit)
+export const ENDOFTEXT = 0, IM_START = 1, IM_END = 2, OBJECT_REF_START = 3, OBJECT_REF_END = 4, BOX_START = 5, BOX_END = 6, QUAD_START = 7, QUAD_END = 8, VISION_START = 9, VISION_END = 10, VISION_PAD = 11, IMAGE_PAD = 12, VIDEO_PAD = 13, TOOL_CALL = 14, END_TOOL_CALL = 15, FIM_PREFIX = 16, FIM_MIDDLE = 17, FIM_SUFFIX = 18, FIM_PAD = 19, REPO_NAME = 20, FILE_SEP = 21, TOOL_RESPONSE = 22, END_TOOL_RESPONSE = 23, THINK = 24, END_THINK = 25, AUDIO_START = 26, AUDIO_END = 27, TTS_PAD = 28, TTS_TEXT_BOS = 29, TTS_TEXT_EOD = 30, TTS_TEXT_BOS_SINGLE = 31, AUDIO_PAD = 32, SPECIALS = 33, PAD = ENDOFTEXT, EOS = IM_END;
+export const ROLE_SYSTEM = 0, ROLE_USER = 1, ROLE_ASSISTANT = 2, ROLE_TOOL = 3;
+export const EFFORTS = ["xhigh", "high", "low", "off"];
+export const FMT = {SYSTEM: "system\nReasoning effort is set to ", ASSISTANT: "assistant\n", TOOL: "tool\n", NEWLINE: "\n", TOOLS_HEAD: "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", TOOLS_MID: "</tools>\n\nIf you choose to call a function, use exactly this format:\n", TOOLS_EXAMPLE: "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"};
+// Every special token a model may not emit: all but <|im_end|>, <|endoftext|>, <think>, </think>, <tool_call> and </tool_call>.
+export const DEFAULT_BANNED = [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 32];
+// END GENERATED specials
 
 // What \s means in the pre-tokenizer pattern: the White_Space property (JS's own \s also has U+FEFF and lacks U+0085).
 const WS = '[\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
 const NOT_WS = `[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]`;
 const PATTERN = new RegExp(`'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\p{L}\\p{N}]+|${WS}+(?!${NOT_WS})|${WS}+`, 'gu');
-const BLANK = new RegExp(`^(?:${WS}|[\\u001c-\\u001f])*$`, 'u');
 const REPLACEMENT = [0xEF, 0xBF, 0xBD];
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -62,12 +68,11 @@ export class Tokenizer {
         if (b === undefined) { plain = false; break; }
         raw.push(b);
       }
-      if (plain && id >= SPECIALS) {
+      if (plain) {                            // a special token decodes to its spelling
         this.bytes[id] = Uint8Array.from(raw);
         this.maxTokenBytes = Math.max(this.maxTokenBytes, raw.length);
       }
     }
-    for (const a of file.added_tokens ?? []) if (a.special && a.id < this.bytes.length) this.bytes[a.id] = null;
     this.byteId = toChar.map((ch) => {
       const id = this.vocab.get(ch);
       if (id === undefined) throw new Error('the vocabulary lacks a byte');
@@ -151,7 +156,7 @@ export class Tokenizer {
     return out;
   }
 
-  // ids -> text, special tokens skipped, invalid byte sequences become U+FFFD.
+  // ids -> text, a special token as its spelling ("<think>"), invalid byte sequences become U+FFFD.
   decode(ids) {
     const stream = new Stream();
     let text = '';
@@ -159,31 +164,75 @@ export class Tokenizer {
     return text + stream.flush();
   }
 
-  // BOS (ROLE text SEP)* ASSISTANT for a conversation that ends with a user message; the newest messages are kept
-  // when maxContext tokens are not enough. messages: [{assistant: false, text}, ...]
-  chatPrompt(messages, maxContext = 384) {
-    if (messages.length === 0 || maxContext < 5) throw new Error('the context cap is too small');
-    if (messages[messages.length - 1].assistant) throw new Error('the conversation must end with a user message');
-    for (const m of messages) if (BLANK.test(m.text)) throw new Error('empty message');
-    const segments = []; // newest first
-    let remaining = maxContext - 2;
+  // The ids that make the model answer a conversation that ends with a user or tool message (training/chatml.py is the reference):
+  // the system turn (the effort and the tools), the messages, the generation prompt. messages: [{role, text, reasoning?, calls?}] with the
+  // role one of 'system', 'user', 'assistant', 'tool'; an assistant message may carry its thinking and its tool calls as finished text
+  // bodies. tools: the text of the tool schemas (one JSON object and a newline each) or null. The newest messages that fit maxContext
+  // tokens are kept; the newest one is cut from the left when it alone is too long. Text is plain: it never becomes a control token.
+  chatPrompt(messages, maxContext = 384, { effort = 'high', tools = null } = {}) {
+    const last = messages[messages.length - 1];
+    if (!last || (last.role !== 'user' && last.role !== 'tool') || !strip(last.text ?? '')) throw new Error('the conversation must end with a non-empty user or tool message');
+    if (!EFFORTS.includes(effort)) throw new Error(`unknown effort ${effort}`);
+    for (const m of messages) if (!ROLES.includes(m.role)) throw new Error(`unknown role ${m.role}`);
+    const head = [IM_START, ...this.encode(FMT.SYSTEM + effort + '.')];
+    if (tools) append(head, [...this.encode(FMT.TOOLS_HEAD + tools + FMT.TOOLS_MID), TOOL_CALL, ...this.encode(FMT.TOOLS_EXAMPLE), END_TOOL_CALL]);
+    head.push(IM_END, ...this.encode(FMT.NEWLINE));
+    const tail = [IM_START, ...this.encode(FMT.ASSISTANT), THINK];
+    if (effort === 'off') tail.push(END_THINK);
+    let budget = maxContext - head.length - tail.length;
+    if (budget < 1) throw new Error('the context cap leaves no room next to the system turn');
+    const turns = []; // newest first
     for (let i = messages.length - 1; i >= 0; i--) {
-      let content = this.encode(messages[i].text);
-      if (content.length + 2 > remaining) {
-        if (segments.length) break;
-        content = content.slice(content.length - (remaining - 2)); // the end of a long immediate parent...
-        const original = messages[i].text.includes('�');
-        while (content.length && !original && this.decode(content).includes('�')) content = content.slice(1); // ...at a UTF-8 boundary
-        if (!content.length) throw new Error('the context cap is too small');
+      const ids = this.turn(messages[i]);
+      if (ids.length <= budget) { turns.push(ids); budget -= ids.length; continue; }
+      if (!turns.length) {                                   // the newest turn alone is too long: keep the end of its text
+        const m = messages[i];
+        const before = [IM_START, ...this.encode(m.role + '\n')];
+        const after = [...(m.role === 'tool' ? this.encode('\n') : []), IM_END, ...this.encode(FMT.NEWLINE)];
+        const room = budget - before.length - after.length;
+        let content = this.encode(m.text ?? '');
+        content = room > 0 ? content.slice(Math.max(0, content.length - room)) : [];
+        const original = (m.text ?? '').includes('\ufffd');
+        while (content.length && !original && this.decode(content).includes('\ufffd')) content = content.slice(1); // ...at a UTF-8 boundary
+        if (!content.length) throw new Error('the context cap is too small to fit a character');
+        turns.push([...before, ...content, ...after]);
       }
-      segments.push([messages[i].assistant ? ASSISTANT : USER, ...content, SEP]);
-      remaining -= segments[segments.length - 1].length;
+      break;
     }
-    const prompt = [BOS];
-    for (let i = segments.length - 1; i >= 0; i--) prompt.push(...segments[i]);
-    prompt.push(ASSISTANT);
-    return prompt;
+    const out = head;
+    for (let i = turns.length - 1; i >= 0; i--) append(out, turns[i]);
+    append(out, tail);
+    return out;
   }
+
+  // One message as ids.
+  turn(m) {
+    const text = m.text ?? '';
+    if (m.role === 'system' || m.role === 'user') return [IM_START, ...this.encode(m.role + '\n' + text), IM_END, ...this.encode(FMT.NEWLINE)];
+    if (m.role === 'tool') return [IM_START, ...this.encode(FMT.TOOL + text + '\n'), IM_END, ...this.encode(FMT.NEWLINE)];
+    const ids = [IM_START, ...this.encode(FMT.ASSISTANT), THINK];
+    append(ids, this.encode(strip(m.reasoning ?? '')));
+    ids.push(END_THINK);
+    append(ids, this.encode(strip(text)));
+    for (const call of m.calls ?? []) ids.push(TOOL_CALL, ...this.encode(call), END_TOOL_CALL);
+    ids.push(IM_END);
+    append(ids, this.encode(FMT.NEWLINE));
+    return ids;
+  }
+}
+
+const ROLES = ['system', 'user', 'assistant', 'tool'];
+
+// str.strip(" \t\r\n\f\v"): ASCII whitespace only, the same in every language port.
+function strip(text) {
+  let a = 0, b = text.length;
+  while (a < b && ' \t\r\n\f\v'.includes(text[a])) a++;
+  while (b > a && ' \t\r\n\f\v'.includes(text[b - 1])) b--;
+  return text.slice(a, b);
+}
+
+function append(out, ids) {
+  for (let i = 0; i < ids.length; i++) out.push(ids[i]);
 }
 
 // Incremental detokenizer that never emits half a character.
@@ -241,8 +290,6 @@ export class Rng {
   uniform() { return Number(this.next() >> 11n) / 9007199254740992; }
 }
 
-// Every special token but <eos>: ids a chat model must never emit.
-export const DEFAULT_BANNED = [PAD, UNK, BOS, SEP, USER, ASSISTANT];
 
 // The next token from the logits: banned ids are excluded, then temperature, top-k, top-p and a draw. Ties are ordered
 // by id. Returns -1 if nothing can be chosen (everything banned, or a non-finite logit).
@@ -288,7 +335,31 @@ export function sample(logits, banned, { temperature = 0.8, topP = 0.9, topK = 4
   return pick;
 }
 
-// Continues the prompt with a model until <eos>, maxNew tokens or the end of the context. forward(ids, pos0, wantLogits)
+// A reply as text (what generate() streams) -> { reasoning, content, toolCalls }. With the effort `off` the prompt has closed the thinking;
+// otherwise the reply starts inside it (and without </think> it is all reasoning). A tool call is a <tool_call>...</tool_call> block, its
+// arguments are JSON when they parse and text otherwise. From the text the control tokens cannot be told from the same words typed as text;
+// training/chatml.py parse_reply, which reads the ids, is the exact one.
+export function parseReply(text, effort = 'high') {
+  let reasoning = null, rest = text;
+  if (effort !== 'off') {
+    const cut = rest.indexOf('</think>');
+    if (cut >= 0) { reasoning = rest.slice(0, cut); rest = rest.slice(cut + 8); } else { reasoning = rest; rest = ''; }
+  }
+  const toolCalls = [];
+  const content = rest.replace(/<tool_call>([\s\S]*?)<\/tool_call>/g, (_, body) => { toolCalls.push(parseCall(body)); return ''; });
+  return { reasoning, content, toolCalls };
+}
+
+function parseCall(body) {
+  const name = /<function=([^>\n]*)>/.exec(body)?.[1] ?? '';
+  const args = {};
+  for (const m of body.matchAll(/<parameter=([^>\n]*)>\n([\s\S]*?)\n<\/parameter>/g)) {
+    try { args[m[1]] = JSON.parse(m[2]); } catch { args[m[1]] = m[2]; }
+  }
+  return { name, arguments: args };
+}
+
+// Continues the prompt with a model until <|im_end|> or <|endoftext|>, maxNew tokens or the end of the context. forward(ids, pos0, wantLogits)
 // returns the next-token logits (a Float32Array) when asked. onText gets every piece of text that became complete; the
 // loop yields to the event loop about every 12 ms so a page stays responsive; signal (an AbortSignal) stops it.
 export async function generate({ tok, forward, contextLen, chunk = 128, prompt, maxNew = 120, sampling = {}, rng, onText, signal }) {
@@ -305,7 +376,7 @@ export async function generate({ tok, forward, contextLen, chunk = 128, prompt, 
     if (signal?.aborted) { reason = 'aborted'; break; }
     const id = sample(logits, DEFAULT_BANNED, sampling, rng);
     if (id < 0) throw new Error('no token can be sampled (non-finite logits)');
-    if (id === EOS) { reason = 'eos'; break; }
+    if (id === IM_END || id === ENDOFTEXT) { reason = 'eos'; break; }
     generated.push(id);
     const text = stream.push(tok, id);
     if (text && onText) onText(text);

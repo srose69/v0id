@@ -45,7 +45,7 @@ func (st *Stream) Flush(out []byte) []byte {
 	return out
 }
 
-// Decode turns ids into UTF-8 text; special tokens are skipped.
+// Decode turns ids into UTF-8 text; a special token becomes its spelling ("<think>").
 func (t *Tokenizer) Decode(ids []int32) string {
 	var st Stream
 	var out []byte

@@ -18,7 +18,7 @@ def metrics_text(m):
 class RunLogger:
     def __init__(self, output, json_lines=False):
         self.output, self.json_lines = Path(output), json_lines
-        self.started, self.steps, self.patience = time.monotonic(), 0, 0
+        self.started, self.steps, self.patience, self.epochs = time.monotonic(), 0, 0, None
 
     def __call__(self, event, **v):
         line = self.render(event, v)
@@ -32,18 +32,25 @@ class RunLogger:
         prefix = f"[{duration(v.get('seconds', time.monotonic() - self.started))}]"
         if event == 'start':
             self.started, self.steps, self.patience = time.monotonic(), v['steps'], v['patience']
+            self.epochs = (v.get('budget') or {}).get('planned_epochs')
             lines = [f"=== {v['stage'].upper()} | {v['model']} | {v['parameters'] / 1e6:.2f}M parameters"
                      f" | {v['device']} | optimizer {v['optimizer']}{' (NVFP4 QAT)' if v['qat'] else ''} ===",
                      f"  train  : {v['steps']:,} steps | batch {v['batch_size']} x {v['grad_accum']}"
                      f" | lr {v['lr']:.2e} | warmup {v['warmup']}",
-                     f"  data   : {json.dumps(v['data'])}",
-                     f"  output : {v['output']}"]
+                     f"  data   : {json.dumps(v['data'])}"]
+            if v.get('budget'):
+                b = v['budget']
+                lines.append(f"  budget : {b['train_target_tokens']:,} target tokens in the data ({b['per_parameter']:.2f} per parameter) | "
+                             f"{v['steps']:,} steps see {b['planned_target_tokens']:,} = TPP {b['tpp']:.2f} over {b['planned_epochs']:.2f} epochs")
+            lines.append(f"  output : {v['output']}")
             if v.get('init'):
                 lines.append(f"  init   : {v['init']} (fresh optimizer)")
             return '\n'.join(lines)
         if event == 'train':
-            fields = [f"{prefix} TRAIN {v['step']:6d}/{self.steps} {v['step'] / self.steps:5.1%}",
-                      f"loss {v['nll']:.4f}", f"lr {v['lr']:.2e}", f"grad {v['grad_norm']:.3f}",
+            fields = [f"{prefix} TRAIN {v['step']:6d}/{self.steps} {v['step'] / self.steps:5.1%}"]
+            if 'epoch' in v:
+                fields.append(f"epoch {v['epoch']:.2f}" + (f"/{self.epochs:.2f}" if self.epochs else ''))
+            fields += [f"loss {v['nll']:.4f}", f"lr {v['lr']:.2e}", f"grad {v['grad_norm']:.3f}",
                       f"{v['tokens_per_second']:,.0f} tgt/s"]
             if v.get('peak_gpu_mib') is not None:
                 fields.append(f"peak {v['peak_gpu_mib'] / 1024:.2f} GiB")

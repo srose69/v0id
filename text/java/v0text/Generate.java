@@ -35,9 +35,9 @@ public final class Generate {
         int pos = prompt.length;
         String reason = "max_new_tokens";
         for (int step = 0; step < maxNew; step++) {
-            int id = Sampler.sample(logits, Sampler.DEFAULT_BANNED, temperature, topP, topK, rng);
+            int id = Sampler.sample(logits, Tokenizer.BANNED, temperature, topP, topK, rng);
             if (id < 0) throw new RuntimeException("no token can be sampled (non-finite logits)");
-            if (id == Tokenizer.EOS) {
+            if (id == Tokenizer.IM_END || id == Tokenizer.ENDOFTEXT) {
                 reason = "eos";
                 break;
             }

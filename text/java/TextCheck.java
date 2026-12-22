@@ -7,7 +7,7 @@ import java.util.*;
 import v0text.*;
 
 public final class TextCheck {
-    static int failures, checks;
+    static int failures, checks, prompts, refusals;
 
     static byte[] unhex(String s) {
         byte[] b = new byte[s.length() / 2];
@@ -45,20 +45,31 @@ public final class TextCheck {
                 for (int id : ids) sb.append(st.push(tok, id));
                 check(sb.append(st.flush()).toString().equals(want), "stream " + f[1]);
             } else if (f[0].equals("CHAT")) {
-                int cap = Integer.parseInt(f[1]);
-                int[] roles = ints(f[3]);
-                String[] hex = f[4].split(",");
-                boolean[] assistant = new boolean[roles.length];
-                String[] texts = new String[roles.length];
-                for (int i = 0; i < roles.length; i++) {
-                    assistant[i] = roles[i] == 1;
-                    texts[i] = text(hex[i]);
+                // CHAT cap effort tools|- ids|- messages, a message being role:text:reasoning|-:call+call|- (all text in hex)
+                int cap = Integer.parseInt(f[1]), effort = Integer.parseInt(f[2]);
+                String tools = f[3].equals("-") ? null : text(f[3]);
+                String[] ms = f[5].split(",", -1);
+                int[] roles = new int[ms.length];
+                String[] texts = new String[ms.length], reasonings = new String[ms.length];
+                String[][] calls = new String[ms.length][];
+                for (int i = 0; i < ms.length; i++) {
+                    String[] p = ms[i].split(":", -1);
+                    roles[i] = Integer.parseInt(p[0]);
+                    texts[i] = text(p[1]);
+                    reasonings[i] = p[2].equals("-") ? null : text(p[2]);
+                    if (!p[3].equals("-")) {
+                        String[] c = p[3].split("\\+");
+                        calls[i] = new String[c.length];
+                        for (int k = 0; k < c.length; k++) calls[i][k] = text(c[k]);
+                    }
                 }
                 try {
-                    int[] got = tok.chatPrompt(assistant, texts, cap);
-                    check(!f[2].equals("-") && Arrays.equals(got, ints(f[2])), "chat " + line);
+                    int[] got = tok.chatPrompt(roles, texts, reasonings, calls, effort, tools, cap);
+                    check(!f[4].equals("-") && Arrays.equals(got, ints(f[4])), "chat " + line);
+                    prompts++;
                 } catch (IllegalArgumentException e) {
-                    check(f[2].equals("-"), "chat error " + line);
+                    check(f[4].equals("-"), "chat error " + line);
+                    refusals++;
                 }
             } else if (f[0].equals("RNG")) {
                 Rng r = new Rng(new BigInteger(f[1]).longValue());
@@ -75,6 +86,7 @@ public final class TextCheck {
                 for (int i = 0; i < draws.length; i++) check(Sampler.sample(logits, banned, temperature, topP, topK, r) == draws[i], "sample " + f[1] + " draw " + i);
             }
         }
+        check(prompts > 150 && refusals > 10, "the fixtures hold " + prompts + " prompts and " + refusals + " refusals");
         System.out.println(checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

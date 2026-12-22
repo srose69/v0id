@@ -69,3 +69,15 @@ def test_telegram_export_is_accepted_with_the_flag(tmp_path):
     out = run_train('--sft', export, '--tgx', '--tgx-target', 'me', '--config', config, '--vocab-size', 400,
                     '--out', tmp_path / 'run')
     assert 'FINISHED' in out
+
+
+def test_sft_says_so_when_no_conversation_fits_the_context(tmp_path):
+    rng = random.Random(2)
+    rows = [{'messages': [{'role': 'user', 'content': ' '.join(rng.choice(WORDS) for _ in range(120))}, {'role': 'assistant', 'content': 'ok'}]} for _ in range(40)]
+    data = tmp_path / 'long.jsonl'
+    data.write_text('\n'.join(map(json.dumps, rows)))
+    config = tmp_path / 'tiny.yaml'
+    config.write_text(yaml.safe_dump(config_to_dict(small_config(vocab_size=400))))                 # a context of 64 tokens
+    done = subprocess.run([sys.executable, str(ROOT / 'train.py'), '--device', 'cpu', '--sft', str(data), '--config', str(config), '--vocab-size', '400',
+                           '--steps', '4', '--warmup', '1', '--out', str(tmp_path / 'run')], capture_output=True, text=True, cwd=ROOT)
+    assert done.returncode != 0 and 'too few conversations fit the model context (64 tokens)' in done.stderr

@@ -46,9 +46,6 @@ type Sampling struct {
 	TopK        int     // 0 = no limit
 }
 
-// DefaultBanned is every special token but <eos>: ids a chat model must never emit.
-var DefaultBanned = []int32{PAD, UNK, BOS, SEP, USER, ASSISTANT}
-
 type cand struct {
 	v float32
 	i int32

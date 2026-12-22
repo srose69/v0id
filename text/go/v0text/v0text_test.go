@@ -14,13 +14,18 @@ type fixtures struct {
 	Decode    [][2]json.RawMessage
 	Chat      []struct {
 		Messages []struct {
-			Assistant bool
+			Role      string
 			Text      string
+			Reasoning *string
+			Calls     []string
 		}
-		Cap int
-		Ids []int32
+		Tools  *string
+		Effort string
+		Cap    int
+		Ids    []int32
 	}
-	Rng []struct {
+	Banned []int32
+	Rng    []struct {
 		Seed string
 		Next []string
 	}
@@ -120,22 +125,52 @@ func validUTF8(b []byte) bool {
 
 func TestChatPrompt(t *testing.T) {
 	f, tok := load(t)
+	prompts, refusals := 0, 0
 	for _, c := range f.Chat {
 		var msgs []Message
 		for _, m := range c.Messages {
-			msgs = append(msgs, Message{Assistant: m.Assistant, Text: m.Text})
+			msg := Message{Role: indexOf(roleNames, m.Role), Text: m.Text, Calls: m.Calls}
+			if m.Reasoning != nil {
+				msg.Reasoning = *m.Reasoning
+			}
+			msgs = append(msgs, msg)
 		}
-		got, err := tok.ChatPrompt(msgs, c.Cap)
+		opt := ChatOptions{Effort: indexOf(efforts, c.Effort)}
+		if c.Tools != nil {
+			opt.Tools = *c.Tools
+		}
+		got, err := tok.ChatPrompt(msgs, c.Cap, opt)
 		if c.Ids == nil {
+			refusals++
 			if err == nil {
 				t.Fatalf("expected an error for %v cap %d, got %v", msgs, c.Cap, got)
 			}
 			continue
 		}
+		prompts++
 		if err != nil || !equal(got, c.Ids) {
-			t.Fatalf("chat %v cap %d = %v (%v), want %v", msgs, c.Cap, got, err, c.Ids)
+			t.Fatalf("chat %v cap %d effort %s = %v (%v), want %v", msgs, c.Cap, c.Effort, got, err, c.Ids)
 		}
 	}
+	if prompts < 150 || refusals < 10 {
+		t.Fatalf("the fixtures hold %d prompts and %d refusals", prompts, refusals)
+	}
+}
+
+func TestDefaultBanned(t *testing.T) {
+	f, _ := load(t)
+	if !equal(DefaultBanned, f.Banned) {
+		t.Fatalf("DefaultBanned = %v, want %v", DefaultBanned, f.Banned)
+	}
+}
+
+func indexOf(list []string, s string) int {
+	for i, x := range list {
+		if x == s {
+			return i
+		}
+	}
+	panic("unknown " + s)
 }
 
 func TestRng(t *testing.T) {

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { Tokenizer, Stream, Rng, sample, DEFAULT_BANNED } from './v0text.js';
+import { Tokenizer, Stream, Rng, sample, parseReply, DEFAULT_BANNED } from './v0text.js';
 
 const path = process.env.V0T_FIXTURES;
 const skip = path ? false : 'V0T_FIXTURES is not set';
@@ -25,10 +25,21 @@ test('decode and the stream match the reference', { skip }, () => {
 });
 
 test('chat prompt matches the reference, errors included', { skip }, () => {
+  let prompts = 0, refusals = 0;
   for (const c of fx.chat) {
-    if (c.ids === null) assert.throws(() => tok.chatPrompt(c.messages, c.cap), JSON.stringify(c.messages));
-    else assert.deepEqual(tok.chatPrompt(c.messages, c.cap), c.ids, JSON.stringify([c.messages, c.cap]));
+    const messages = c.messages.map((m) => ({ role: m.role, text: m.text, reasoning: m.reasoning ?? undefined, calls: m.calls }));
+    const options = { effort: c.effort, tools: c.tools };
+    if (c.ids === null) { assert.throws(() => tok.chatPrompt(messages, c.cap, options), JSON.stringify(c.messages)); refusals++; }
+    else { assert.deepEqual(tok.chatPrompt(messages, c.cap, options), c.ids, JSON.stringify([c.messages, c.cap, c.effort])); prompts++; }
   }
+  assert.ok(prompts > 150 && refusals > 10, `${prompts} prompts and ${refusals} refusals`);
+});
+
+test('a reply is read back into thinking, an answer and tool calls', () => {
+  const call = '<tool_call>\n<function=search>\n<parameter=q>\nv0id\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>';
+  assert.deepEqual(parseReply(`let me look</think>sure${call}`), { reasoning: 'let me look', content: 'sure', toolCalls: [{ name: 'search', arguments: { q: 'v0id', n: 3 } }] });
+  assert.deepEqual(parseReply('no thinking', 'off'), { reasoning: null, content: 'no thinking', toolCalls: [] });
+  assert.deepEqual(parseReply('still thinking'), { reasoning: 'still thinking', content: '', toolCalls: [] });
 });
 
 test('the random stream is xoshiro256**', { skip }, () => {
@@ -46,5 +57,5 @@ test('the sampler draws what the reference draws', { skip }, () => {
     for (let i = 0; i < c.draws.length; i++) assert.equal(sample(logits, c.banned, cfg, r), c.draws[i], `${JSON.stringify(cfg)} draw ${i}`);
   }
   assert.equal(sample(Float32Array.from([1, 2]), [0, 1], { temperature: 0.8, topP: 0.9, topK: 40 }, new Rng(1)), -1);
-  assert.deepEqual(DEFAULT_BANNED, [0, 1, 2, 3, 5, 6]);
+  assert.deepEqual(DEFAULT_BANNED, fx.banned);
 });

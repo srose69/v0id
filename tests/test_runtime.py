@@ -172,19 +172,19 @@ def test_context_length_is_enforced(tmp_path, tok):
 
 @pytest.mark.parametrize('backend', BACKENDS)
 def test_chat_prompt_and_greedy_reply_match_torch(tmp_path, tok, backend):
-    model, session, meta = make_bundle(tmp_path, tok, variant('default'), backend=backend)
+    model, session, meta = make_bundle(tmp_path, tok, dict(variant('default'), context_len=256), backend=backend)     # room for the system turn
     messages = [{'role': 'user', 'content': 'hello there my friend'},
                 {'role': 'assistant', 'content': 'hi how are you'},
                 {'role': 'user', 'content': 'fine thanks and you'}]
-    prompt = chat.encode_prompt(messages, tok, meta['context_cap'])
-    assert prompt == D.encode_prompt(messages, tok, meta['context_cap'])
+    prompt = chat.encode_prompt(messages, tok, 200)
+    assert prompt == D.encode_prompt(messages, tok, 200)
     ids = list(prompt)
     for _ in range(10):                                  # reference decoding recomputes the full prefix
         with torch.no_grad():
             logits = model(torch.tensor([ids]))[0, -1].clone()
-        logits[[i for i in range(7) if i != D.EOS]] = -float('inf')
+        logits[chat.C.banned_ids()] = -float('inf')
         token = int(logits.argmax())
-        if token == D.EOS:
+        if token in chat.C.STOP:
             break
         ids.append(token)
     result = chat.generate(session, tok, prompt, 10, 0., 1., 0, np.random.default_rng(0))
@@ -334,7 +334,7 @@ def test_exported_go_module_builds_and_generates_the_tokens_of_another_backend(t
     assert built.returncode == 0, built.stderr
     (tmp_path / 'cpp').mkdir()
     _, reference, _ = make_bundle(tmp_path / 'cpp', tok, variant('default'), backend='cpp')
-    prompt = [2] + tok.encode('hello there my friend', add_special_tokens=False).ids
+    prompt = tok.encode('hello there my friend', add_special_tokens=False).ids         # raw text: no BOS, there is none
     want = generate(reference, tok, prompt, 14, 0.0, 0.9, 40, np.random.default_rng(0))['token_ids']
     done = sp.run(['./chat.bin', '-prompt', 'hello there my friend', '-tokens', '14', '-temperature', '0', '-ids', '-threads', '2'],
                   cwd=tmp_path / 'out', capture_output=True, text=True)

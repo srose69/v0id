@@ -48,7 +48,7 @@ RULES = [
     (r'^primitives/java|^dynamik/java(me)?\.py$|^dynamik/tokbin\.py$', [backend('java'), backend('javame'), backend('javashards'), name('test_java_text')]),
     (r'^text/java/v0text/', [name('test_java_text'), file('tests/test_java.py')]),
     (r'^text/java/', [file('tests/test_java.py'), name('test_java_text'), file('tests/test_emulator.py')]),
-    (r'^text/c/|^text/gen_unicode\.py$|^tests/text_fixtures\.py$', [file('tests/test_text.py'), file('tests/test_text_ports.py')]),
+    (r'^text/c/|^text/gen_(unicode|specials)\.py$|^tests/text_fixtures\.py$', [file('tests/test_text.py'), file('tests/test_text_ports.py')]),
     (r'^models/configs/', [file('tests/test_configs.py'), file('tests/test_config.py')]),
     (r'^pytest\.ini$|^tests/(conftest|changed|test_runtime)\.py$|^models/|^training/|^dynamik/(build|layout|session|stdio|bundle|export|__init__|cpp)\.py$'
      r'|^(train|pack|chat)\.py$', [EVERYTHING]),

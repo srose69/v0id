@@ -1,12 +1,14 @@
 """Corpora, tokenizer and examples for pretraining (--pt) and SFT (--sft).
 
-Plain sources: ``.txt``/``.md`` (documents separated by blank lines), ``.jsonl`` ({"text": ...} per line for PT,
-{"messages": [{"role", "content"}, ...]} ending with an assistant message for SFT), or a
-directory of those. With ``tgx=True`` the sources are Telegram Desktop JSON exports instead.
+Plain sources: ``.txt``/``.md`` (documents separated by blank lines), ``.jsonl`` ({"text": ...} per line for PT; for SFT
+{"messages": [{"role", "content", "reasoning"?, "tool_calls"?}, ...], "tools"?: [...], "reasoning_effort"?: ...} ending with an
+assistant message, see training/chatml.py for the format), or a directory of those. With ``tgx=True`` the sources are Telegram
+Desktop JSON exports instead. Pretraining separates documents with <|endoftext|> and can rewrite a share of them as fill-in-the-middle.
 """
 import collections
 import json
 import math
+import random
 import re
 import unicodedata
 from pathlib import Path
@@ -15,8 +17,8 @@ import numpy as np
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-SPECIAL_TOKENS = ['<pad>', '<unk>', '<bos>', '<sep>', '<eos>', '<user>', '<assistant>']
-PAD, UNK, BOS, SEP, EOS, USER, ASSISTANT = range(len(SPECIAL_TOKENS))
+from . import chatml
+from .chatml import ENDOFTEXT, EOS, PAD, SPECIAL_TOKENS
 SOURCE_SUFFIXES = ('.txt', '.md', '.jsonl', '.json')
 
 
@@ -24,7 +26,7 @@ SOURCE_SUFFIXES = ('.txt', '.md', '.jsonl', '.json')
 def train_tokenizer(texts, vocab_size):
     if vocab_size < 256 + len(SPECIAL_TOKENS):
         raise ValueError('vocab_size must fit the byte alphabet and the special tokens')
-    tokenizer = Tokenizer(models.BPE(unk_token='<unk>'))
+    tokenizer = Tokenizer(models.BPE())            # byte-level: nothing is ever unknown
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.train_from_iterator(texts, trainers.BpeTrainer(
@@ -37,7 +39,7 @@ def load_tokenizer(source):
     tokenizer = source if isinstance(source, Tokenizer) else Tokenizer.from_file(str(source))
     if [tokenizer.token_to_id(s) for s in SPECIAL_TOKENS] != list(range(len(SPECIAL_TOKENS))):
         raise ValueError(f'tokenizer must have {SPECIAL_TOKENS} as ids 0..{len(SPECIAL_TOKENS) - 1}')
-    # Chat text containing a literal "<eos>" must not inject control tokens.
+    # Text containing a literal "<|im_end|>" must not inject control tokens.
     tokenizer.encode_special_tokens = True
     return tokenizer
 
@@ -189,57 +191,59 @@ def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None
         for path in files:
             for line in path.read_text(encoding='utf-8').split('\n'):
                 if line.strip():
-                    messages = json.loads(line)['messages']
+                    row = json.loads(line)
+                    messages = row['messages']
                     if len(messages) < 2 or messages[-1]['role'] != 'assistant':
                         raise ValueError(f'{path}: every row needs messages ending with an assistant reply')
-                    rows.append(messages)
+                    bad = {m['role'] for m in messages} - set(chatml.ROLES)
+                    if bad:
+                        raise ValueError(f'{path}: unknown roles {sorted(bad)}; roles are {chatml.ROLES}')
+                    rows.append({k: row[k] for k in ('messages', 'tools', 'reasoning_effort') if k in row})
+    rows = [row if isinstance(row, dict) else {'messages': row} for row in rows]
     if len(rows) < 14:
         raise ValueError(f'need at least 14 dialogues for train/validation/test splits, found {len(rows)}')
     return rows
 
 
 # ---------------------------------------------------------------------------- chat format
-def encode_prompt(messages, tokenizer, max_context_tokens=384):
-    """BOS (ROLE text SEP)* ASSISTANT, newest messages kept when the cap is hit."""
-    if max_context_tokens < 5:
-        raise ValueError('context cap must be >= 5')
-    if not messages or messages[-1]['role'] != 'user':
-        raise ValueError('context must end with a user message')
-    segments, remaining = [], max_context_tokens - 2
-    for message in reversed(messages):
-        role = message['role']
-        if role not in ('user', 'assistant') or not message['content'].strip():
-            raise ValueError('messages need role user/assistant and non-empty text')
-        content = tokenizer.encode(message['content'], add_special_tokens=False).ids
-        if len(content) + 2 > remaining:
-            if segments:
-                break
-            content = content[-(remaining - 2):]   # keep the end of a long immediate parent
-            while content:                          # ...at a UTF-8 boundary
-                decoded = tokenizer.decode(content)
-                if '�' not in decoded or '�' in message['content']:
-                    break
-                content = content[1:]
-            if not content:
-                raise ValueError('context cap too small to fit a character')
-        segments.append([USER if role == 'user' else ASSISTANT] + content + [SEP])
-        remaining -= len(segments[-1])
-    prompt = [BOS]
-    for segment in reversed(segments):
-        prompt.extend(segment)
-    return prompt + [ASSISTANT]
+def row_effort(row):
+    """The reasoning effort a row was written for: its own, else `high` if an assistant message thinks, else `off`."""
+    if row.get('reasoning_effort'):
+        return row['reasoning_effort']
+    thinks = any(m.get('reasoning') or m.get('reasoning_content') for m in row['messages'] if m['role'] == 'assistant')
+    return 'high' if thinks else 'off'
 
 
-def encode_dialogue(messages, tokenizer, context_cap):
-    reply = tokenizer.encode(messages[-1]['content'], add_special_tokens=False).ids
-    if not reply:
+def encode_prompt(messages, tokenizer, cap=384, tools=None, effort='high'):
+    """The ids that make the model answer `messages` (see chatml.chat_prompt); `tools` is a list of function schemas."""
+    return chatml.chat_prompt(messages, tokenizer, cap, chatml.format_tool_specs(tools) if tools else None, effort)
+
+
+def encode_dialogue(row, tokenizer, max_len):
+    """A whole conversation as (ids, mask): the system turn, every message, no generation prompt; cut to `max_len` tokens. mask[t] = 1
+    where ids[t] is produced by the model (every assistant turn: its thinking, answer, tool calls and <|im_end|>). None if nothing is."""
+    effort = row_effort(row)
+    ids = chatml.header(tokenizer, chatml.format_tool_specs(row['tools']) if row.get('tools') else None, effort)
+    mask = [0] * len(ids)
+    for message in row['messages']:
+        turn_ids, turn_mask = chatml.turn(tokenizer, message, effort)
+        ids += turn_ids
+        mask += turn_mask
+    ids, mask = ids[:max_len], mask[:max_len]
+    if not any(mask):
         return None
-    return encode_prompt(messages[:-1], tokenizer, context_cap), reply + [EOS]
+    dtype = np.uint16 if tokenizer.get_vocab_size() <= 65536 else np.uint32
+    return np.array(ids, dtype=dtype), np.array(mask, dtype=np.uint8)
+
+
+def target_count(ids, n):
+    """How many tokens of an example are supervised: `n` is the length of the unsupervised prefix, or a 0/1 mask."""
+    return len(ids) - n if isinstance(n, int) else int(np.asarray(n)[1:].sum())
 
 
 # ---------------------------------------------------------------------------- datasets
 class Examples:
-    """Sequence of (ids, n_context): ids[:-1] are inputs, ids[n_context:] are supervised."""
+    """Sequence of (ids, n): ids[:-1] are inputs; the supervised tokens are ids[n:] (n an int) or those with mask[t] = 1 (n a 0/1 sequence)."""
     def __len__(self):
         raise NotImplementedError
 
@@ -249,6 +253,11 @@ class Examples:
     @property
     def description(self):
         return {}
+
+    @property
+    def target_tokens(self):
+        """How many tokens one pass over the data supervises."""
+        return sum(target_count(ids, n) for ids, n in (self[i] for i in range(len(self))))
 
 
 class TokenBlocks(Examples):
@@ -269,29 +278,57 @@ class TokenBlocks(Examples):
     def description(self):
         return {'tokens': int(len(self.tokens)), 'blocks': len(self), 'block_size': self.block_size}
 
+    @property
+    def target_tokens(self):
+        return int(len(self.tokens)) - 1                 # every token but the first is predicted once
+
 
 class Dialogues(Examples):
     def __init__(self, rows):
-        self.rows = rows  # (prompt ids, reply ids)
+        self.rows = rows  # (ids, mask) arrays: mask[t] = 1 where ids[t] is produced by the model
 
     def __len__(self):
         return len(self.rows)
 
     def __getitem__(self, index):
-        prompt, reply = self.rows[index]
-        return prompt + reply, len(prompt)
+        ids, mask = self.rows[index]
+        return ids.tolist(), mask
 
     @property
     def description(self):
-        return {'dialogues': len(self.rows), 'reply_tokens': sum(len(r) for _, r in self.rows)}
+        return {'dialogues': len(self.rows), 'tokens': sum(len(ids) for ids, _ in self.rows), 'target_tokens': self.target_tokens}
+
+    @property
+    def target_tokens(self):
+        return sum(int(mask[1:].sum()) for _, mask in self.rows)
+
+    @property
+    def longest_reply(self):
+        """The longest run of supervised tokens: the longest thing the model has to say in one go."""
+        longest = 0
+        for _, mask in self.rows:
+            padded = np.concatenate(([0], mask, [0]))
+            edges = np.flatnonzero(np.diff(padded))
+            if len(edges):
+                longest = max(longest, int((edges[1::2] - edges[::2]).max()))
+        return longest
 
 
-def encode_stream(texts, tokenizer):
+def encode_stream(texts, tokenizer, fim_rate=0.0, seed=0):
+    """Documents as one token stream, <|endoftext|> after each. A share `fim_rate` of them is rewritten as fill-in-the-middle:
+    a random split of the text into prefix, middle and suffix, laid out prefix-suffix-middle (chatml.fim_ids)."""
     dtype = np.uint16 if tokenizer.get_vocab_size() <= 65536 else np.uint32
+    rng = random.Random(seed)
     out = []
     for start in range(0, len(texts), 1024):
-        for encoding in tokenizer.encode_batch(texts[start:start + 1024], add_special_tokens=False):
-            out.append(np.array([BOS, *encoding.ids, EOS], dtype=dtype))
+        batch = texts[start:start + 1024]
+        for text, encoding in zip(batch, tokenizer.encode_batch(batch, add_special_tokens=False)):
+            if fim_rate and len(text) > 1 and rng.random() < fim_rate:
+                i, j = sorted((rng.randrange(len(text) + 1), rng.randrange(len(text) + 1)))
+                ids = chatml.fim_ids(tokenizer, text[:i], text[j:], text[i:j])
+            else:
+                ids = encoding.ids + [ENDOFTEXT]
+            out.append(np.array(ids, dtype=dtype))
     return np.concatenate(out)
 
 
@@ -309,13 +346,24 @@ def split_dialogues(rows, validation_fraction=.075, test_fraction=.075):
     return rows[:cut], rows[cut:cut2], rows[cut2:]
 
 
-def encode_dialogues(rows, tokenizer, context_cap):
-    encoded = [pair for pair in (encode_dialogue(m, tokenizer, context_cap) for m in rows) if pair]
+def encode_dialogues(rows, tokenizer, max_len):
+    encoded = [pair for pair in (encode_dialogue(row, tokenizer, max_len) for row in rows) if pair is not None]
     return Dialogues(encoded)
 
 
 def message_texts(rows):
-    return (m['content'] for messages in rows for m in messages)
+    """Every piece of text of the rows, for training a tokenizer: the messages with the words the chat format puts around them (the
+    system turn, the role names), as often as they occur in the training examples, so that the template costs a few tokens, not thirty."""
+    for row in rows:
+        yield 'system\nReasoning effort is set to ' + row_effort(row) + '.'
+        for m in row['messages']:
+            yield m['role'] + '\n' + (m.get('content') or '')
+            yield m.get('reasoning') or m.get('reasoning_content') or ''
+            for call in m.get('tool_calls') or []:
+                yield chatml.call_body(call)
+        if row.get('tools'):
+            yield chatml.TOOLS_HEAD + chatml.format_tool_specs(row['tools']) + chatml.TOOLS_MID + chatml.TOOLS_EXAMPLE
+    yield 'assistant\n'
 
 
 def collate(examples, device='cpu'):
@@ -324,10 +372,14 @@ def collate(examples, device='cpu'):
     inputs = torch.full((len(examples), length), PAD, dtype=torch.long)
     labels = torch.full_like(inputs, -100)
     valid = torch.zeros_like(inputs, dtype=torch.bool)
-    for i, (ids, n_context) in enumerate(examples):
+    for i, (ids, n) in enumerate(examples):
         size = len(ids) - 1
         inputs[i, :size] = torch.as_tensor(ids[:-1])
-        labels[i, n_context - 1:size] = torch.as_tensor(ids[n_context:])
+        if isinstance(n, int):
+            labels[i, n - 1:size] = torch.as_tensor(ids[n:])
+        else:
+            targets = torch.as_tensor(ids[1:], dtype=torch.long)
+            labels[i, :size] = torch.where(torch.as_tensor(np.asarray(n)[1:], dtype=torch.bool), targets, torch.full_like(targets, -100))
         valid[i, :size] = True
     return tuple(t.to(device) for t in (inputs, valid, labels))
 

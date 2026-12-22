@@ -3,7 +3,7 @@ string hashing: the ids of the merges, the bytes of every token and the Unicode 
 
 All integers are big endian (java.io.DataInputStream order):
   int magic 'V0TB' | int nvocab | int nmerges | 256 x int byte_id
-  nvocab x (uint16 length, bytes)      length 0xFFFF = special token, no bytes
+  nvocab x (uint16 length, bytes)      length 0xFFFF = a token without bytes; the special tokens have theirs (their spelling)
   nmerges x (int a, int b, int c)      merge rank = index; a b -> c
   int nL, nL x (int lo, int hi) | int nN, nN x (int lo, int hi)
 """
@@ -46,10 +46,9 @@ def tokenizer_bin(tokenizer_json):
     vocab, merges = data['model']['vocab'], data['model']['merges']
     n_vocab = max(vocab.values()) + 1
     to_cp, from_cp = byte_tables()
-    special = {a['id'] for a in data.get('added_tokens', []) if a.get('special')} | set(range(7))
     tokens = [None] * n_vocab
     for spelling, token_id in vocab.items():
-        if token_id in special or any(ord(ch) not in from_cp for ch in spelling):
+        if any(ord(ch) not in from_cp for ch in spelling):
             continue
         tokens[token_id] = bytes(from_cp[ord(ch)] for ch in spelling)
     byte_id = [vocab[chr(cp)] for cp in to_cp]

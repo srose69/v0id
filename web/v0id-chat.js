@@ -1,7 +1,10 @@
 // <v0id-chat src="./model/"></v0id-chat>: a small chat box that loads a v0id model from the folder in `src` and runs
 // it in the page. Attributes: src (required), title, placeholder, max-new (default 120), temperature (0.8),
-// top-p (0.9), top-k (40). Style it through the CSS variables --v0id-bg, --v0id-fg, --v0id-accent, --v0id-border.
+// top-p (0.9), top-k (40), system (a system message), effort (off by default: the model answers at once; xhigh, high or low let it think
+// first, and the box shows "thinking…" until the answer starts). Style it through the CSS variables --v0id-bg, --v0id-fg, --v0id-accent,
+// --v0id-border.
 import { loadModel } from './v0id.js';
+import { parseReply } from './v0text.js';
 
 const STYLE = `
 :host { display: block; font: 15px/1.45 system-ui, sans-serif; color: var(--v0id-fg, #1c1c1c); }
@@ -54,7 +57,7 @@ class V0idChat extends HTMLElement {
     this.input.value = '';
     this.send.disabled = true;
     this.stop.hidden = false;
-    this.history.push({ assistant: false, text });
+    this.history.push({ role: 'user', text });
     this.bubble('user', text);
     const reply = this.bubble('bot', '…');
     let shown = '';
@@ -62,12 +65,20 @@ class V0idChat extends HTMLElement {
     const started = performance.now();
     try {
       const num = (name, fallback) => (this.hasAttribute(name) ? Number(this.getAttribute(name)) : fallback);
-      const result = await this.model.chat(this.history, {
-        maxNew: num('max-new', 120), signal: this.abort.signal, seed: Date.now() % 2 ** 31,
+      const effort = this.getAttribute('effort') ?? 'off';
+      const system = this.getAttribute('system');
+      const result = await this.model.chat(system ? [{ role: 'system', text: system }, ...this.history] : this.history, {
+        maxNew: num('max-new', 120), signal: this.abort.signal, seed: Date.now() % 2 ** 31, effort,
         sampling: { temperature: num('temperature', 0.8), topP: num('top-p', 0.9), topK: num('top-k', 40) },
-        onText: (s) => { shown += s; reply.textContent = shown; this.log.scrollTop = this.log.scrollHeight; },
+        onText: (s) => {
+          shown += s;
+          reply.textContent = effort === 'off' ? shown : (shown.includes('</think>') ? parseReply(shown, effort).content : 'thinking…');
+          this.log.scrollTop = this.log.scrollHeight;
+        },
       });
-      this.history.push({ assistant: true, text: shown || ' ' });
+      const parsed = parseReply(shown, effort);
+      if (effort !== 'off') reply.textContent = parsed.content || ' ';
+      this.history.push({ role: 'assistant', text: parsed.content || ' ', reasoning: parsed.reasoning ?? undefined });
       this.status.textContent = `${result.ids.length} tokens, ${(result.ids.length / (Math.max(performance.now() - started, 1) / 1000)).toFixed(1)} tokens/s (${result.reason})`;
     } catch (e) {
       reply.textContent = `error: ${e.message}`;

@@ -81,7 +81,7 @@ must include Commons Clause.
 - PHP backend: matrix products through FFI to a CBLAS library (OpenBLAS or the system BLAS), a pure-PHP fallback, worker processes with shared memory.
 - `chat.py --export DIR`: `libv0id.so`, `weights.bin` and a C header, a three-function ABI for any language with a C FFI. With `--backend go` it writes a ready Go module instead: the model as a Go package, the text layer, the weights and a chat program.
 - `chat.py --export DIR --backend wasm`: a folder of static files; `<v0id-chat src="DIR/">` runs the model in a web page, no server code, nothing leaves the browser.
-- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the chat prompt format, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`), Go (`text/go`), JavaScript (`text/js`) and Java (`text/java`, also the CLDC subset for phones), tested against the Python implementation.
+- Text layer (byte-level BPE tokenizer for a `tokenizer.json`, the 33 special tokens of Qwen4 and its ChatML chat format with a system turn, thinking and tool calls, UTF-8-safe streaming detokenizer, top-k/top-p sampler with a reproducible random stream) in C (`text/c`), Go (`text/go`), JavaScript (`text/js`) and Java (`text/java`, also the CLDC subset for phones), tested against the Python implementation.
 - Out-of-range calls return an error code and touch no memory; long prompts are split into chunks.
 - Chat, raw continuation, `--bench` and `--info` from one entry point.
 

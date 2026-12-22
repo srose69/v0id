@@ -43,7 +43,7 @@ def test_java_se_export_builds_and_generates_the_tokens_of_another_backend(tmp_p
     assert done.returncode == 0, done.stderr
     (tmp_path / 'cpp').mkdir()
     _, reference, _ = make_bundle(tmp_path / 'cpp', tok, variant('default'), backend='cpp')
-    prompt = [2] + tok.encode('hello there my friend', add_special_tokens=False).ids
+    prompt = tok.encode('hello there my friend', add_special_tokens=False).ids         # raw text: no BOS, there is none
     want = generate(reference, tok, prompt, 14, 0.0, 0.9, 40, np.random.default_rng(0))['token_ids']
     run = subprocess.run([JAVA, '-cp', 'classes', 'Chat', '--prompt', 'hello there my friend', '--tokens', '14', '--temperature', '0', '--ids',
                           '--threads', '2'], cwd=out, capture_output=True, text=True)

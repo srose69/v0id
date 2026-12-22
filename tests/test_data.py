@@ -15,28 +15,6 @@ def message(ident, sender, text, parent=None, **extra):
     return {**row, **extra}
 
 
-def test_prompt_format_and_newest_messages_survive_truncation(tokenizer):
-    messages = [{'role': 'user', 'content': 'first old question'},
-                {'role': 'assistant', 'content': 'old answer'},
-                {'role': 'user', 'content': 'newest question'}]
-    ids = D.encode_prompt(messages, tokenizer, 384)
-    assert ids[0] == D.BOS and ids[-1] == D.ASSISTANT and ids.count(D.SEP) == 3
-    cut = D.encode_prompt(messages, tokenizer, 36)          # oldest turn dropped, newest kept whole
-    assert len(cut) <= 36 and tokenizer.decode(cut) == 'old answernewest question'
-    tiny = D.encode_prompt(messages, tokenizer, 12)         # a too-long newest turn keeps its end
-    assert len(tiny) == 12 and tokenizer.decode(tiny) == 'question'
-
-
-def test_labels_supervise_exactly_the_reply_and_eos(tokenizer):
-    prompt = D.encode_prompt([{'role': 'user', 'content': 'hello there'}], tokenizer)
-    reply = tokenizer.encode('hi how are you', add_special_tokens=False).ids + [D.EOS]
-    inputs, valid, labels = D.collate([(prompt + reply, len(prompt))])
-    supervised = labels[0][labels[0] != -100].tolist()
-    assert supervised == reply
-    first = (labels[0] != -100).nonzero()[0].item()
-    assert inputs[0, first].item() == D.ASSISTANT and valid[0, first]
-
-
 def test_pretraining_blocks_cover_the_stream_including_the_short_tail():
     blocks = D.TokenBlocks(torch.arange(11).numpy().astype('uint16'), 4)
     assert len(blocks) == 3
@@ -84,10 +62,10 @@ def test_plain_sources(tmp_path):
 
 
 def test_tokenizer_contract(tokenizer):
-    assert [tokenizer.token_to_id(s) for s in D.SPECIAL_TOKENS] == list(range(7))
-    assert tokenizer.encode('<eos>', add_special_tokens=False).ids != [D.EOS]   # text cannot inject control tokens
+    assert [tokenizer.token_to_id(s) for s in D.SPECIAL_TOKENS] == list(range(33))
+    assert tokenizer.encode('<|im_end|>', add_special_tokens=False).ids != [D.EOS]   # text cannot inject control tokens
     with pytest.raises(ValueError):
-        D.train_tokenizer(['x'], 100)
+        D.train_tokenizer(['x'], 100)               # no room for the bytes and the 33 special tokens
 
 
 def test_the_sender_listing_shows_from_ids_and_trainable_dialogues(tmp_path):
@@ -126,9 +104,9 @@ def test_several_targets_are_merged_in_time_order_and_each_speaks_as_the_assista
     one = D.sft_dialogues([export], tgx=True, target_id='user1')
     both = D.sft_dialogues([export], tgx=True, target_id=['user1', 'user2'])
     assert len(one) == 20 and len(both) == 40
-    replies = [row[-1]['content'] for row in both]
+    replies = [row['messages'][-1]['content'] for row in both]
     assert replies[:4] == ['Anna answers 1', 'Boris answers 3', 'Anna answers 5', 'Boris answers 7']   # chronological, interleaved
-    assert all(row[-1]['role'] == 'assistant' and row[0]['role'] == 'user' for row in both)
+    assert all(row['messages'][-1]['role'] == 'assistant' and row['messages'][0]['role'] == 'user' for row in both)
     assert D.sft_dialogues([export], tgx=True, target_id=['user1', 'user1']) == one                       # a repeated id adds nothing
 
 
@@ -151,4 +129,14 @@ def test_jsonl_rows_survive_unicode_line_separators_inside_a_string(tmp_path):
     sft = tmp_path / 'sft.jsonl'
     messages = [{'role': 'user', 'content': odd}, {'role': 'assistant', 'content': 'ok'}]
     sft.write_text((json.dumps({'messages': messages}, ensure_ascii=False) + '\n') * 14, encoding='utf-8')     # 14 is the least that splits
-    assert D.sft_dialogues([sft]) == [messages] * 14
+    assert D.sft_dialogues([sft]) == [{'messages': messages}] * 14
+
+
+def test_target_tokens_count_what_one_pass_supervises():
+    import numpy as np
+    blocks = D.TokenBlocks(np.arange(1, 1002, dtype=np.uint16), 128)                 # 1001 tokens: 1000 are predicted, the last block is short
+    assert blocks.target_tokens == 1000 == D.Examples.target_tokens.fget(blocks)
+    mask = lambda *bits: np.array(bits, dtype=np.uint8)
+    dialogues = D.Dialogues([(np.array([1, 2, 3, 4, 5], dtype=np.uint16), mask(0, 0, 1, 1, 1)), (np.array([1, 2, 3], dtype=np.uint16), mask(0, 1, 0))])
+    assert dialogues.target_tokens == 4 == D.Examples.target_tokens.fget(dialogues)
+    assert dialogues.longest_reply == 3 and dialogues.description['dialogues'] == 2

@@ -6,11 +6,58 @@ package v0text;
  * text/c/v0id_text.c, text/go and the Python training code.
  */
 public final class Tokenizer {
-    public static final int PAD = 0, UNK = 1, BOS = 2, SEP = 3, EOS = 4, USER = 5, ASSISTANT = 6, SPECIALS = 7;
+    // BEGIN GENERATED specials (text/gen_specials.py from training/chatml.py, do not edit)
+    public static final int ENDOFTEXT = 0;
+    public static final int IM_START = 1;
+    public static final int IM_END = 2;
+    public static final int OBJECT_REF_START = 3;
+    public static final int OBJECT_REF_END = 4;
+    public static final int BOX_START = 5;
+    public static final int BOX_END = 6;
+    public static final int QUAD_START = 7;
+    public static final int QUAD_END = 8;
+    public static final int VISION_START = 9;
+    public static final int VISION_END = 10;
+    public static final int VISION_PAD = 11;
+    public static final int IMAGE_PAD = 12;
+    public static final int VIDEO_PAD = 13;
+    public static final int TOOL_CALL = 14;
+    public static final int END_TOOL_CALL = 15;
+    public static final int FIM_PREFIX = 16;
+    public static final int FIM_MIDDLE = 17;
+    public static final int FIM_SUFFIX = 18;
+    public static final int FIM_PAD = 19;
+    public static final int REPO_NAME = 20;
+    public static final int FILE_SEP = 21;
+    public static final int TOOL_RESPONSE = 22;
+    public static final int END_TOOL_RESPONSE = 23;
+    public static final int THINK = 24;
+    public static final int END_THINK = 25;
+    public static final int AUDIO_START = 26;
+    public static final int AUDIO_END = 27;
+    public static final int TTS_PAD = 28;
+    public static final int TTS_TEXT_BOS = 29;
+    public static final int TTS_TEXT_EOD = 30;
+    public static final int TTS_TEXT_BOS_SINGLE = 31;
+    public static final int AUDIO_PAD = 32;
+    public static final int SPECIALS = 33, PAD = ENDOFTEXT, EOS = IM_END;
+    public static final int ROLE_SYSTEM = 0, ROLE_USER = 1, ROLE_ASSISTANT = 2, ROLE_TOOL = 3;
+    public static final int EFFORT_XHIGH = 0, EFFORT_HIGH = 1, EFFORT_LOW = 2, EFFORT_OFF = 3;
+    static final String FMT_SYSTEM = "system\nReasoning effort is set to ";
+    static final String FMT_ASSISTANT = "assistant\n";
+    static final String FMT_TOOL = "tool\n";
+    static final String FMT_NEWLINE = "\n";
+    static final String FMT_TOOLS_HEAD = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    static final String FMT_TOOLS_MID = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+    static final String FMT_TOOLS_EXAMPLE = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+    static final String[] EFFORTS = {"xhigh", "high", "low", "off"};
+    /** Every special token a model may not emit: all but <|im_end|>, <|endoftext|>, <think>, </think>, <tool_call> and </tool_call>. */
+    public static final int[] BANNED = {1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 32};
+    // END GENERATED specials
 
     private final int nVocab;
     private final int[] byteId = new int[256];
-    final byte[][] bytes;           // raw bytes of every token, null for special tokens
+    final byte[][] bytes;           // raw bytes of every token (a special token: its spelling), null for a token without any
     private final int[] mergeA, mergeB, mergeC;
     private final int[] slotA, slotB, slotRank;
     private final int slotMask;
@@ -261,7 +308,7 @@ public final class Tokenizer {
         return out.toArray();
     }
 
-    /** ids -> text; special tokens are skipped, invalid byte sequences become U+FFFD. */
+    /** ids -> text; a special token is its spelling ("&lt;think&gt;"), invalid byte sequences become U+FFFD. */
     public String decode(int[] ids, int count) {
         Stream st = new Stream();
         StringBuffer sb = new StringBuffer();
@@ -270,58 +317,136 @@ public final class Tokenizer {
         return sb.toString();
     }
 
-    private static boolean blank(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (!(isSpace(c) || (c >= 0x1C && c <= 0x1F))) return false;
+    private static boolean isAsciiSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0x0B;
+    }
+
+    /** str.strip(" \t\r\n\f\v"): ASCII whitespace only, the same in every language port. */
+    static String strip(String s) {
+        int a = 0, b = s.length();
+        while (a < b && isAsciiSpace(s.charAt(a))) a++;
+        while (b > a && isAsciiSpace(s.charAt(b - 1))) b--;
+        return s.substring(a, b);
+    }
+
+    private static String cat(String a, String b, String c) {
+        return new StringBuffer().append(a).append(b).append(c).toString();
+    }
+
+    private static String roleName(int role) {
+        return role == ROLE_SYSTEM ? "system" : role == ROLE_USER ? "user" : role == ROLE_ASSISTANT ? "assistant" : "tool";
+    }
+
+    private void enc(Ints out, String text) {
+        if (text.length() == 0) return;
+        int[] ids = encode(text);
+        for (int i = 0; i < ids.length; i++) out.add(ids[i]);
+    }
+
+    private static int[] slice(int[] a, int from) {
+        int[] r = new int[a.length - from];
+        System.arraycopy(a, from, r, 0, r.length);
+        return r;
+    }
+
+    /** One message as ids. reasoning and calls may be null. */
+    private int[] turn(int role, String text, String reasoning, String[] calls) {
+        Ints out = new Ints();
+        out.add(IM_START);
+        if (role == ROLE_SYSTEM || role == ROLE_USER) {
+            enc(out, cat(roleName(role), "\n", text));
+        } else if (role == ROLE_TOOL) {
+            enc(out, cat(FMT_TOOL, text, "\n"));
+        } else {
+            enc(out, FMT_ASSISTANT);
+            out.add(THINK);
+            enc(out, strip(reasoning == null ? "" : reasoning));
+            out.add(END_THINK);
+            enc(out, strip(text));
+            if (calls != null) {
+                for (int i = 0; i < calls.length; i++) {
+                    out.add(TOOL_CALL);
+                    enc(out, calls[i]);
+                    out.add(END_TOOL_CALL);
+                }
+            }
         }
-        return true;
+        out.add(IM_END);
+        enc(out, FMT_NEWLINE);
+        return out.toArray();
     }
 
     /**
-     * BOS (ROLE text SEP)* ASSISTANT for a conversation that ends with a user message; the newest messages are kept when
-     * maxContext tokens are not enough. assistant[i] says whether message i is the assistant's.
+     * The ids that make the model answer a conversation that ends with a user or tool message (training/chatml.py is the reference): the
+     * system turn (the effort and the tools), the newest messages that fit cap tokens, the generation prompt. roles are ROLE_*; reasonings
+     * (assistant thinking) and calls (assistant tool calls as finished text bodies) may be null or hold nulls; tools is the text of the tool
+     * schemas (one JSON object and a newline each) or null. When the newest message alone is too long its text is cut from the left.
+     * Text is plain: it never becomes a control token. Throws IllegalArgumentException when no prompt can be built.
      */
-    public int[] chatPrompt(boolean[] assistant, String[] texts, int maxContext) {
-        int count = texts.length;
-        if (count == 0 || maxContext < 5) throw new IllegalArgumentException("the context cap is too small");
-        if (assistant[count - 1]) throw new IllegalArgumentException("the conversation must end with a user message");
-        for (int i = 0; i < count; i++) if (blank(texts[i])) throw new IllegalArgumentException("empty message");
-        int[][] segments = new int[count][];
-        int used = 0, remaining = maxContext - 2, total = 0;
+    public int[] chatPrompt(int[] roles, String[] texts, String[] reasonings, String[][] calls, int effort, String tools, int cap) {
+        int count = roles.length;
+        if (count == 0 || effort < 0 || effort > 3) throw new IllegalArgumentException("conversation");
+        for (int i = 0; i < count; i++) {
+            if (roles[i] < 0 || roles[i] > 3) throw new IllegalArgumentException("role");
+        }
+        int lastRole = roles[count - 1];
+        if (lastRole != ROLE_USER && lastRole != ROLE_TOOL) throw new IllegalArgumentException("the conversation must end with a user or tool message");
+        if (strip(texts[count - 1]).length() == 0) throw new IllegalArgumentException("empty message");
+        Ints h = new Ints();
+        h.add(IM_START);
+        enc(h, cat(FMT_SYSTEM, EFFORTS[effort], "."));
+        if (tools != null && tools.length() > 0) {
+            enc(h, cat(FMT_TOOLS_HEAD, tools, FMT_TOOLS_MID));
+            h.add(TOOL_CALL);
+            enc(h, FMT_TOOLS_EXAMPLE);
+            h.add(END_TOOL_CALL);
+        }
+        h.add(IM_END);
+        enc(h, FMT_NEWLINE);
+        Ints t = new Ints();
+        t.add(IM_START);
+        enc(t, FMT_ASSISTANT);
+        t.add(THINK);
+        if (effort == EFFORT_OFF) t.add(END_THINK);
+        int budget = cap - h.n - t.n;
+        if (budget < 1) throw new IllegalArgumentException("the context cap is too small");
+        int[][] turns = new int[count][]; // newest first
+        int used = 0;
         for (int m = count - 1; m >= 0; m--) {
-            int[] content = encode(texts[m]);
-            int from = 0, n = content.length;
-            if (n + 2 > remaining) {
-                if (used > 0) break;
-                from = n - (remaining - 2); // the end of a long immediate parent...
-                n = remaining - 2;
-                boolean original = texts[m].indexOf('�') >= 0;
-                while (n > 0 && !original) { // ...starting at a UTF-8 boundary
-                    int[] part = new int[n];
-                    System.arraycopy(content, from, part, 0, n);
-                    if (decode(part, n).indexOf('�') < 0) break;
-                    from++;
-                    n--;
-                }
-                if (n <= 0) throw new IllegalArgumentException("the context cap is too small");
+            int[] ids = turn(roles[m], texts[m], reasonings == null ? null : reasonings[m], calls == null ? null : calls[m]);
+            if (ids.length <= budget) {
+                turns[used++] = ids;
+                budget -= ids.length;
+                continue;
             }
-            int[] seg = new int[n + 2];
-            seg[0] = assistant[m] ? ASSISTANT : USER;
-            System.arraycopy(content, from, seg, 1, n);
-            seg[n + 1] = SEP;
-            segments[used++] = seg;
-            remaining -= n + 2;
-            total += n + 2;
+            if (used == 0) { // the newest turn alone is too long: keep the end of its text
+                Ints before = new Ints();
+                before.add(IM_START);
+                enc(before, cat(roleName(roles[m]), "\n", ""));
+                Ints after = new Ints();
+                if (roles[m] == ROLE_TOOL) enc(after, "\n");
+                after.add(IM_END);
+                enc(after, FMT_NEWLINE);
+                int room = budget - before.n - after.n;
+                int[] content = encode(texts[m]);
+                content = room <= 0 ? new int[0] : content.length > room ? slice(content, content.length - room) : content;
+                boolean original = texts[m].indexOf('�') >= 0;
+                while (content.length > 0 && !original && decode(content, content.length).indexOf('�') >= 0) content = slice(content, 1); // ...at a UTF-8 boundary
+                if (content.length == 0) throw new IllegalArgumentException("the context cap is too small to fit a character");
+                int[] cut = new int[before.n + content.length + after.n];
+                System.arraycopy(before.a, 0, cut, 0, before.n);
+                System.arraycopy(content, 0, cut, before.n, content.length);
+                System.arraycopy(after.a, 0, cut, before.n + content.length, after.n);
+                turns[used++] = cut;
+            }
+            break;
         }
-        int[] prompt = new int[total + 2];
-        prompt[0] = BOS;
-        int p = 1;
-        for (int s = used - 1; s >= 0; s--) {
-            System.arraycopy(segments[s], 0, prompt, p, segments[s].length);
-            p += segments[s].length;
+        Ints out = new Ints();
+        for (int i = 0; i < h.n; i++) out.add(h.a[i]);
+        for (int k = used - 1; k >= 0; k--) {
+            for (int i = 0; i < turns[k].length; i++) out.add(turns[k][i]);
         }
-        prompt[p] = ASSISTANT;
-        return prompt;
+        for (int i = 0; i < t.n; i++) out.add(t.a[i]);
+        return out.toArray();
     }
 }

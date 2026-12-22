@@ -97,14 +97,15 @@ public final class ChatCanvas extends Canvas implements Runnable {
         dots.start();
         try {
             int n = msgs.size() - 1;
-            boolean[] assistant = new boolean[n];
+            int[] roles = new int[n];
             String[] texts = new String[n];
             for (int i = 0; i < n; i++) {
                 Msg m = (Msg) msgs.elementAt(i);
-                assistant[i] = !m.mine;
+                roles[i] = m.mine ? Tokenizer.ROLE_USER : Tokenizer.ROLE_ASSISTANT;
                 texts[i] = m.text.toString();
             }
-            int[] prompt = tok.chatPrompt(assistant, texts, Math.min(192, engine.contextLen() / 2));
+            // effort off: the thinking is closed before the model starts, so the screen shows the answer only
+            int[] prompt = tok.chatPrompt(roles, texts, null, null, Tokenizer.EFFORT_OFF, null, Math.min(192, engine.contextLen() / 2));
             tokens = 0;
             Generate.Result r = Generate.run(tok, new Generate.Forward() {
                 public void forward(int[] ids, int pos0, boolean want, float[] logits) {

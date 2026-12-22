@@ -26,7 +26,6 @@ static int is_space(uint32_t c) {
            c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
 }
 /* What Python's str.strip() removes. */
-static int is_py_space(uint32_t c) { return is_space(c) || (c >= 0x1C && c <= 0x1F); }
 
 /* ============================================================== UTF-8 */
 /* Length of the sequence starting at p (1..4) when it is valid. 0: invalid, err = bytes of the maximal invalid
@@ -379,13 +378,6 @@ v0t_tokenizer* v0t_load(const char* json, size_t len) {
     t->moff[t->n_vocab] = (uint32_t)mpos;
     t->off[t->n_vocab] = (uint32_t)bpos;
     free(by_id);
-    for (int id = 0; id < V0T_SPECIALS; ++id) t->special[id] = 1;
-    int added = j_get(&p, root, "added_tokens");
-    if (added >= 0 && p.nodes[added].t == J_ARR)
-        for (int c = p.nodes[added].first; c >= 0; c = p.nodes[c].next) {
-            int idn = j_get(&p, c, "id"), sp = j_get(&p, c, "special");
-            if (idn >= 0 && sp >= 0 && p.nodes[sp].b && (int)p.nodes[idn].num < t->n_vocab) t->special[(int)p.nodes[idn].num] = 1;
-        }
 
     uint32_t size = 1;
     while (size < (uint32_t)t->n_vocab * 2) size <<= 1;
@@ -660,82 +652,187 @@ static int has_fffd(const uint8_t* p, size_t n) {
     return 0;
 }
 
-static int blank(const char* s, size_t n) {
-    const uint8_t* u = (const uint8_t*)s;
-    for (size_t i = 0; i < n;) {
-        int err, l = utf8_step(u + i, n - i, &err);
-        if (l <= 0) return -1;
-        if (!is_py_space(utf8_get(u + i, l))) return 0;
-        i += (size_t)l;
+/* ids growing on demand */
+typedef struct {
+    int32_t* p;
+    int n, cap;
+    int oom;
+} ivec;
+
+static void iv_push(ivec* v, int32_t id) {
+    if (v->oom) return;
+    if (v->n == v->cap) {
+        int cap = v->cap ? v->cap * 2 : 64;
+        int32_t* q = (int32_t*)realloc(v->p, sizeof(int32_t) * (size_t)cap);
+        if (!q) { v->oom = 1; return; }
+        v->p = q;
+        v->cap = cap;
     }
-    return 1;
+    v->p[v->n++] = id;
 }
 
-int v0t_chat_prompt(const v0t_tokenizer* t, const v0t_message* msgs, int count, int max_ctx, int32_t* out, int cap) {
-    if (count < 1 || max_ctx < 5 || !msgs) return V0T_E_ARGS;
-    if (msgs[count - 1].role != 0) return V0T_E_ROLE;
-    size_t text_bytes = 0;
-    for (int i = 0; i < count; ++i) {
-        if (msgs[i].role != 0 && msgs[i].role != 1) return V0T_E_ROLE;
-        int b = blank(msgs[i].text, msgs[i].len);
-        if (b < 0) return V0T_E_UTF8;
-        if (b) return V0T_E_EMPTY;
-        text_bytes += msgs[i].len;
-    }
-    /* newest first; segments are stored back to back, newest at the front */
-    int32_t* stash = (int32_t*)malloc(sizeof(int32_t) * (text_bytes + 2 * (size_t)count + 8));
-    int32_t* tmp = (int32_t*)malloc(sizeof(int32_t) * (text_bytes + 8));
-    int* seg_start = (int*)malloc(sizeof(int) * ((size_t)count + 1));
-    if (!stash || !tmp || !seg_start) { free(stash); free(tmp); free(seg_start); return V0T_E_ARGS; }
-    int used = 0, segs = 0, remaining = max_ctx - 2, status = 0;
-    for (int m = count - 1; m >= 0; --m) {
-        int n = v0t_encode(t, msgs[m].text, msgs[m].len, tmp, (int)text_bytes + 8);
-        if (n < 0) { status = V0T_E_UTF8; break; }
-        int32_t* content = tmp;
-        if (n + 2 > remaining) {
-            if (segs) break;
-            content = tmp + (n - (remaining - 2));          /* keep the end of a long immediate parent */
-            n = remaining - 2;
-            int original_has = has_fffd((const uint8_t*)msgs[m].text, msgs[m].len);
-            while (n > 0) {                                    /* ...starting at a UTF-8 boundary */
-                size_t cap_bytes = (size_t)n * (size_t)(t->max_token_bytes + 1) + 8;
-                char* buf = (char*)malloc(cap_bytes);
-                if (!buf) { status = V0T_E_ARGS; break; }
-                size_t w = v0t_decode(t, content, n, buf, cap_bytes);
-                int ok = original_has || !has_fffd((const uint8_t*)buf, w);
-                free(buf);
-                if (ok) break;
-                ++content;
-                --n;
-            }
-            if (status) break;
-            if (n <= 0) { status = V0T_E_CAP; break; }
-        }
-        seg_start[segs++] = used;
-        stash[used++] = msgs[m].role == 0 ? V0T_USER : V0T_ASSISTANT;
-        memcpy(stash + used, content, sizeof(int32_t) * (size_t)n);
-        used += n;
-        stash[used++] = V0T_SEP;
-        remaining -= n + 2;
-    }
-    int total = status ? status : used + 2;
-    if (!status) {
-        int pos = 0;
-        if (pos < cap) out[pos] = V0T_BOS;
-        ++pos;
-        for (int s = segs - 1; s >= 0; --s) {                  /* oldest segment first */
-            int from = seg_start[s], to = (s == segs - 1) ? used : seg_start[s + 1];
-            for (int i = from; i < to; ++i, ++pos)
-                if (pos < cap) out[pos] = stash[i];
-        }
-        if (pos < cap) out[pos] = V0T_ASSISTANT;
-        ++pos;
-        total = pos > cap ? V0T_E_CAP : pos;
-    }
-    free(stash);
+static void iv_append(ivec* v, const int32_t* ids, int n) {
+    for (int i = 0; i < n; ++i) iv_push(v, ids[i]);
+}
+
+/* Encodes the concatenation a + b + c and appends the ids (one string, as the reference does). 0, or a negative error. */
+static int enc3(const v0t_tokenizer* t, ivec* v, const char* a, size_t al, const char* b, size_t bl, const char* c, size_t cl) {
+    size_t total = al + bl + cl;
+    if (!total) return 0;
+    char* buf = (char*)malloc(total);
+    int32_t* tmp = (int32_t*)malloc(sizeof(int32_t) * (total + 1));
+    if (!buf || !tmp) { free(buf); free(tmp); return V0T_E_ARGS; }
+    if (al) memcpy(buf, a, al);
+    if (bl) memcpy(buf + al, b, bl);
+    if (cl) memcpy(buf + al + bl, c, cl);
+    int n = v0t_encode(t, buf, total, tmp, (int)total + 1);
+    free(buf);
+    if (n < 0) { free(tmp); return V0T_E_UTF8; }
+    iv_append(v, tmp, n);
     free(tmp);
-    free(seg_start);
-    return total;
+    return 0;
+}
+
+#define LIT(s) (s), sizeof(s) - 1
+
+static int ascii_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
+
+/* str.strip(" \t\r\n\f\v"): ASCII whitespace only, in every language port */
+static void strip_ascii(const char** s, size_t* n) {
+    while (*n && ascii_ws((*s)[0])) { ++*s; --*n; }
+    while (*n && ascii_ws((*s)[*n - 1])) --*n;
+}
+
+static const char* const ROLE_NAMES[4] = {"system\n", "user\n", "assistant\n", "tool\n"};
+static const size_t ROLE_NAME_LENS[4] = {7, 5, 10, 5};
+
+/* one message as ids; 0 or a negative error */
+static int render_turn(const v0t_tokenizer* t, ivec* v, const v0t_message* m) {
+    int err;
+    iv_push(v, V0T_IM_START);
+    if (m->role == V0T_ROLE_SYSTEM || m->role == V0T_ROLE_USER) {
+        if ((err = enc3(t, v, ROLE_NAMES[m->role], ROLE_NAME_LENS[m->role], m->text, m->len, NULL, 0))) return err;
+    } else if (m->role == V0T_ROLE_TOOL) {
+        if ((err = enc3(t, v, LIT("tool\n"), m->text, m->len, LIT("\n")))) return err;
+    } else {
+        const char* r = m->reasoning;
+        size_t rl = r ? m->reasoning_len : 0;
+        const char* c = m->text;
+        size_t cl = m->len;
+        strip_ascii(&r, &rl);
+        strip_ascii(&c, &cl);
+        if ((err = enc3(t, v, LIT(V0T_FMT_ASSISTANT), NULL, 0, NULL, 0))) return err;
+        iv_push(v, V0T_THINK);
+        if ((err = enc3(t, v, r, rl, NULL, 0, NULL, 0))) return err;
+        iv_push(v, V0T_END_THINK);
+        if ((err = enc3(t, v, c, cl, NULL, 0, NULL, 0))) return err;
+        for (int i = 0; i < m->n_calls; ++i) {
+            iv_push(v, V0T_TOOL_CALL);
+            if ((err = enc3(t, v, m->calls[i], m->call_lens[i], NULL, 0, NULL, 0))) return err;
+            iv_push(v, V0T_END_TOOL_CALL);
+        }
+    }
+    iv_push(v, V0T_IM_END);
+    return enc3(t, v, LIT(V0T_FMT_NEWLINE), NULL, 0, NULL, 0);
+}
+
+int v0t_chat_prompt(const v0t_tokenizer* t, const v0t_message* msgs, int count, int effort, const char* tools, size_t tools_len,
+                    int max_ctx, int32_t* out, int cap) {
+    static const char* const efforts[] = V0T_EFFORTS;
+    if (count < 1 || !msgs || effort < 0 || effort > 3 || max_ctx < 1) return V0T_E_ARGS;
+    for (int i = 0; i < count; ++i)
+        if (msgs[i].role < 0 || msgs[i].role > 3) return V0T_E_ROLE;
+    const v0t_message* last = &msgs[count - 1];
+    if (last->role != V0T_ROLE_USER && last->role != V0T_ROLE_TOOL) return V0T_E_ROLE;
+    const char* lt = last->text;
+    size_t ll = last->len;
+    strip_ascii(&lt, &ll);
+    if (!ll) return V0T_E_EMPTY;
+
+    int err = 0;
+    ivec head = {0}, tail = {0}, body = {0};
+    ivec* turns = NULL;
+    int n_turns = 0;
+    iv_push(&head, V0T_IM_START);
+    if ((err = enc3(t, &head, LIT(V0T_FMT_SYSTEM), efforts[effort], strlen(efforts[effort]), LIT("."))) != 0) goto done;
+    if (tools && tools_len) {
+        if ((err = enc3(t, &head, LIT(V0T_FMT_TOOLS_HEAD), tools, tools_len, LIT(V0T_FMT_TOOLS_MID))) != 0) goto done;
+        iv_push(&head, V0T_TOOL_CALL);
+        if ((err = enc3(t, &head, LIT(V0T_FMT_TOOLS_EXAMPLE), NULL, 0, NULL, 0)) != 0) goto done;
+        iv_push(&head, V0T_END_TOOL_CALL);
+    }
+    iv_push(&head, V0T_IM_END);
+    if ((err = enc3(t, &head, LIT(V0T_FMT_NEWLINE), NULL, 0, NULL, 0)) != 0) goto done;
+    iv_push(&tail, V0T_IM_START);
+    if ((err = enc3(t, &tail, LIT(V0T_FMT_ASSISTANT), NULL, 0, NULL, 0)) != 0) goto done;
+    iv_push(&tail, V0T_THINK);
+    if (effort == V0T_EFFORT_OFF) iv_push(&tail, V0T_END_THINK);
+    if (head.oom || tail.oom) { err = V0T_E_ARGS; goto done; }
+
+    int budget = max_ctx - head.n - tail.n;
+    if (budget < 1) { err = V0T_E_CAP; goto done; }
+    turns = (ivec*)calloc((size_t)count, sizeof(ivec));
+    if (!turns) { err = V0T_E_ARGS; goto done; }
+    for (int m = count - 1; m >= 0; --m) {
+        ivec* v = &turns[n_turns];
+        if ((err = render_turn(t, v, &msgs[m])) != 0) { n_turns++; goto done; }
+        if (v->oom) { n_turns++; err = V0T_E_ARGS; goto done; }
+        if (v->n <= budget) { budget -= v->n; ++n_turns; continue; }
+        if (n_turns == 0) {                                   /* the newest turn alone is too long: keep the end of its text */
+            const v0t_message* mm = &msgs[m];
+            ivec before = {0}, after = {0}, content = {0};
+            int e2 = 0;
+            iv_push(&before, V0T_IM_START);
+            e2 = enc3(t, &before, ROLE_NAMES[mm->role], ROLE_NAME_LENS[mm->role], NULL, 0, NULL, 0);
+            if (!e2 && mm->role == V0T_ROLE_TOOL) e2 = enc3(t, &after, LIT("\n"), NULL, 0, NULL, 0);
+            iv_push(&after, V0T_IM_END);
+            if (!e2) e2 = enc3(t, &after, LIT(V0T_FMT_NEWLINE), NULL, 0, NULL, 0);
+            if (!e2) e2 = enc3(t, &content, mm->text, mm->len, NULL, 0, NULL, 0);
+            if (!e2 && (before.oom || after.oom || content.oom)) e2 = V0T_E_ARGS;
+            if (!e2) {
+                int room = budget - before.n - after.n;
+                int from = room > 0 && content.n > room ? content.n - room : (room > 0 ? 0 : content.n);
+                int n = content.n - from;
+                int original_has = has_fffd((const uint8_t*)mm->text, mm->len);
+                while (n > 0) {                                /* ...starting at a UTF-8 boundary */
+                    size_t cap_bytes = (size_t)n * (size_t)(t->max_token_bytes + 1) + 8;
+                    char* buf = (char*)malloc(cap_bytes);
+                    if (!buf) { e2 = V0T_E_ARGS; break; }
+                    size_t w = v0t_decode(t, content.p + from, n, buf, cap_bytes);
+                    int ok = original_has || !has_fffd((const uint8_t*)buf, w);
+                    free(buf);
+                    if (ok) break;
+                    ++from;
+                    --n;
+                }
+                if (!e2 && n <= 0) e2 = V0T_E_CAP;
+                if (!e2) {
+                    v->n = 0;
+                    iv_append(v, before.p, before.n);
+                    iv_append(v, content.p + from, n);
+                    iv_append(v, after.p, after.n);
+                    if (v->oom) e2 = V0T_E_ARGS;
+                }
+            }
+            free(before.p); free(after.p); free(content.p);
+            if (e2) { n_turns++; err = e2; goto done; }
+            budget -= v->n;
+            ++n_turns;
+        }
+        break;
+    }
+    iv_append(&body, head.p, head.n);
+    for (int k = n_turns - 1; k >= 0; --k) iv_append(&body, turns[k].p, turns[k].n);
+    iv_append(&body, tail.p, tail.n);
+    if (body.oom) { err = V0T_E_ARGS; goto done; }
+    if (body.n > cap) { err = V0T_E_CAP; goto done; }
+    memcpy(out, body.p, sizeof(int32_t) * (size_t)body.n);
+    err = body.n;
+done:
+    for (int k = 0; k < n_turns; ++k) free(turns[k].p);
+    free(turns);
+    free(head.p); free(tail.p); free(body.p);
+    return err;
 }
 
 /* ============================================================== sampler */
@@ -766,10 +863,8 @@ uint64_t v0t_rng_next(v0t_rng* r) {
 double v0t_rng_uniform(v0t_rng* r) { return (double)(v0t_rng_next(r) >> 11) * (1.0 / 9007199254740992.0); }
 
 int v0t_default_banned(int32_t* out) {
-    int n = 0;
-    for (int i = 0; i < V0T_SPECIALS; ++i)
-        if (i != V0T_EOS) out[n++] = i;
-    return n;
+    for (int i = 0; i < V0T_N_BANNED; ++i) out[i] = V0T_BANNED[i];
+    return V0T_N_BANNED;
 }
 
 typedef struct {

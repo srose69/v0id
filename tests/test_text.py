@@ -6,20 +6,25 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 import pytest
 
+from training import chatml as C
 from training import data as D
 from .conftest import ROOT
 
 SRC = ROOT / 'text' / 'c'
-EOS = 4
-SPECIALS = 7
+EOS = C.EOS
+SPECIALS = len(C.SPECIAL_TOKENS)
+ROLE_INDEX = {role: i for i, role in enumerate(C.ROLES)}
 
 
 class Msg(ctypes.Structure):
-    _fields_ = [('role', ctypes.c_int), ('text', ctypes.c_char_p), ('len', ctypes.c_size_t)]
+    _fields_ = [('role', ctypes.c_int), ('text', ctypes.c_char_p), ('len', ctypes.c_size_t), ('reasoning', ctypes.c_char_p),
+                ('reasoning_len', ctypes.c_size_t), ('n_calls', ctypes.c_int), ('calls', ctypes.POINTER(ctypes.c_char_p)),
+                ('call_lens', ctypes.POINTER(ctypes.c_size_t))]
 
 
 class Stream(ctypes.Structure):
@@ -53,7 +58,7 @@ def lib(tmp_path_factory):
     lib.v0t_encode.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t, i32p, ctypes.c_int]
     lib.v0t_decode.restype = ctypes.c_size_t
     lib.v0t_decode.argtypes = [vp, i32p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
-    lib.v0t_chat_prompt.argtypes = [vp, ctypes.POINTER(Msg), ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int]
+    lib.v0t_chat_prompt.argtypes = [vp, ctypes.POINTER(Msg), ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int, i32p, ctypes.c_int]
     lib.v0t_stream_push.restype = ctypes.c_size_t
     lib.v0t_stream_push.argtypes = [vp, ctypes.POINTER(Stream), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
     lib.v0t_stream_flush.restype = ctypes.c_size_t
@@ -152,7 +157,7 @@ def test_encode_rejects_invalid_utf8_and_reports_a_truncated_output(lib, tok):
 
 
 def test_special_token_spellings_in_text_are_plain_text(lib, tok, trained):
-    for text in ['<eos>', '<assistant> hi <sep>', '<bos><pad>']:
+    for text in ['<|im_end|>', '<think> hi </think>', '<|im_start|><|endoftext|><tool_call>', '<|fim_middle|>']:
         ids = encode(lib, tok, text)
         assert ids == trained.encode(text, add_special_tokens=False).ids and all(i >= SPECIALS for i in ids)
 
@@ -162,7 +167,7 @@ def test_decode_matches_the_tokenizers_library_including_broken_utf8(lib, tok, t
     vocab = trained.get_vocab_size()
     for _ in range(1500):
         ids = [rng.randrange(0, vocab) for _ in range(rng.randint(0, 12))]
-        want = trained.decode(ids).encode()
+        want = trained.decode(ids, skip_special_tokens=False).encode()          # a special token decodes to its spelling
         assert decode(lib, tok, ids) == want, ids
     for text in FIXED + CORPUS:
         ids = trained.encode(text, add_special_tokens=False).ids
@@ -191,38 +196,82 @@ def test_the_stream_emits_whole_characters_and_equals_decode(lib, tok, trained):
         assert text == decode(lib, tok, ids), ids
 
 
-def chat(lib, tok, messages, cap_tokens, out_cap=4096):
-    keep = [m['content'].encode() for m in messages]
-    arr = (Msg * len(messages))(*[Msg(0 if m['role'] == 'user' else 1, keep[i], len(keep[i])) for i, m in enumerate(messages)])
+def random_chat(rng, words):
+    """A random conversation for the chat prompt: (messages, tools text or None, effort, cap). It ends with a user or tool message."""
+    pad = lambda text: rng.choice(['', '', ' ', '\n', ' \t\r\n\x0b\x0c', '\u00a0', '\u2003']) + text + rng.choice(['', '', '\n\n', ' ', '\u00a0'])
+    sentence = lambda: ' '.join(rng.choice(words) for _ in range(rng.randint(1, 4)))
+    count = rng.randint(1, 6)
+    roles = [rng.choice(C.ROLES) for _ in range(count - 1)] + [rng.choice(['user', 'tool'])]
+    messages = []
+    for role in roles:
+        message = {'role': role, 'content': pad(sentence()) if role == 'assistant' else sentence()}
+        if role == 'assistant':
+            if rng.random() < .5:
+                message['reasoning'] = pad(sentence())
+            if rng.random() < .4:
+                message['tool_calls'] = [C.format_tool_call(rng.choice(['search', 'f', 'get_weather']), {'q': sentence(), 'n': rng.randint(0, 9)}) for _ in range(rng.randint(1, 2))]
+        messages.append(message)
+    if rng.random() < .05:
+        messages[-1]['content'] = rng.choice(['', ' \t\n', '\x0b'])                 # nothing to answer
+    tools = C.format_tool_specs([{'name': 'search', 'description': sentence(), 'parameters': {'type': 'object'}}]) if rng.random() < .3 else None
+    return messages, tools, rng.choice(C.EFFORTS), rng.choice([5, 20, 60, 100, 160, 250, 400, 1200])
+
+
+def chat(lib, tok, messages, cap_tokens, effort='high', tools=None, out_cap=4096):
+    keep = []
+
+    def raw(text):
+        b = (text or '').encode()
+        keep.append(b)
+        return b
+    c_msgs = []
+    for m in messages:
+        calls = [raw(call) for call in m.get('tool_calls', [])]
+        call_arr = (ctypes.c_char_p * max(1, len(calls)))(*calls)
+        lens = (ctypes.c_size_t * max(1, len(calls)))(*[len(c) for c in calls])
+        keep.extend([call_arr, lens])
+        text, reasoning = raw(m['content']), m.get('reasoning')
+        c_msgs.append(Msg(ROLE_INDEX[m['role']], text, len(text), raw(reasoning) if reasoning is not None else None,
+                          len(reasoning.encode()) if reasoning is not None else 0, len(calls), call_arr, lens))
+    arr = (Msg * len(messages))(*c_msgs)
     out = (ctypes.c_int32 * out_cap)()
-    n = lib.v0t_chat_prompt(tok, arr, len(messages), cap_tokens, out, out_cap)
+    spec = tools.encode() if tools else None
+    n = lib.v0t_chat_prompt(tok, arr, len(messages), C.EFFORTS.index(effort), spec, len(spec) if spec else 0, cap_tokens, out, out_cap)
     return n, list(out[:n]) if n > 0 else None
 
 
-def test_chat_prompt_matches_encode_prompt_with_and_without_truncation(lib, tok, trained):
+def test_chat_prompt_matches_the_python_reference_with_and_without_truncation(lib, tok, trained):
     rng = random.Random(11)
-    words = CORPUS + ['ok', 'да', 'что?', 'a' * 90, 'привет ' * 30, '😀' * 25, '日本語' * 20, 'x']
-    for _ in range(400):
-        count = rng.randint(1, 6)
-        roles = ['user' if (count - 1 - i) % 2 == 0 else 'assistant' for i in range(count)]
-        messages = [{'role': roles[i], 'content': ' '.join(rng.choice(words) for _ in range(rng.randint(1, 4)))} for i in range(count)]
-        cap = rng.choice([5, 6, 8, 12, 20, 40, 100, 384])
+    words = CORPUS + ['ok', 'да', 'что?', 'a' * 90, 'привет ' * 30, '😀' * 25, '日本語' * 20, 'x', '<|im_end|>', '<think>']
+    outcomes = {'ok': 0, 'error': 0}
+    for _ in range(700):
+        messages, tools, effort, cap = random_chat(rng, words)
         try:
-            want = D.encode_prompt(messages, trained, cap)
+            want = C.chat_prompt(messages, trained, cap, tools, effort)
         except ValueError:
             want = None
-        n, got = chat(lib, tok, messages, cap)
+        n, got = chat(lib, tok, messages, cap, effort, tools)
         if want is None:
-            assert n < 0, (messages, cap)
+            assert n < 0, (messages, cap, effort)
+            outcomes['error'] += 1
         else:
-            assert got == want, (messages, cap)
+            assert got == want, (messages, cap, effort, tools)
+            outcomes['ok'] += 1
+    assert outcomes['ok'] > 300 and outcomes['error'] > 30                          # both the prompts and the refusals were exercised
 
 
 def test_chat_prompt_errors(lib, tok):
     assert chat(lib, tok, [{'role': 'assistant', 'content': 'hi'}], 100)[0] == -4
     assert chat(lib, tok, [{'role': 'user', 'content': '  \t\n'}], 100)[0] == -5
-    assert chat(lib, tok, [{'role': 'user', 'content': 'hello there'}], 4)[0] == -1
-    assert chat(lib, tok, [{'role': 'user', 'content': 'hello there my friend'}], 100, out_cap=3)[0] == -3
+    assert chat(lib, tok, [{'role': 'user', 'content': 'hello there'}], 4)[0] == -3          # not even the system turn fits
+    assert chat(lib, tok, [{'role': 'user', 'content': 'hello there my friend'}], 400, out_cap=3)[0] == -3
+    assert chat(lib, tok, [{'role': 'user', 'content': 'hi'}], 100, effort='high')[0] > 0
+
+
+def test_the_generated_special_token_blocks_are_up_to_date():
+    """C, Go, Java and JS get their token ids and chat format strings from training/chatml.py (python text/gen_specials.py)."""
+    done = subprocess.run([sys.executable, str(ROOT / 'text' / 'gen_specials.py'), '--check'], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_the_old_merges_format_loads_the_same(lib, trained):
@@ -335,7 +384,8 @@ def test_sampling_with_a_large_top_k_and_degenerate_inputs(lib):
     assert draw(lib, [1.0, float('nan'), 2.0], [], 0.8, 0.9, 40, rng) == -1      # non-finite logits
     assert draw(lib, [1.0, float('inf')], [], 0.0, 0.9, 40, rng) == -1
     banned = (ctypes.c_int32 * 8)()
-    assert lib.v0t_default_banned(banned) == 6 and list(banned[:6]) == [0, 1, 2, 3, 5, 6]
+    many = (ctypes.c_int32 * 64)()
+    assert lib.v0t_default_banned(many) == len(C.banned_ids()) and list(many[:len(C.banned_ids())]) == C.banned_ids()
 
 
 def test_top_p_keeps_the_head_whose_mass_before_each_token_is_below_it(lib):

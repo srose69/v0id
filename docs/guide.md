@@ -72,13 +72,40 @@ order before the chronological split. `python -m training.tgx EXPORT.json` lists
 (`from_id`, name, message and reply counts, the dialogues each would yield) and prints the commands.
 
 *Splits*: PT keeps the last 2% of documents for validation; SFT is 85/7.5/7.5 in source order. The
-tokenizer (byte-level BPE, `--vocab-size`, special tokens `<pad> <unk> <bos> <sep> <eos> <user> <assistant>`
-as ids 0–6) is trained on the training split only, or given with `--tokenizer`; `--init` reuses the
-checkpoint's. PT documents are `<bos> text <eos>`. SFT prompts are
-`<bos> (<user>|<assistant> text <sep>)* <assistant>`, the reply is `text <eos>`, and only the reply is
-supervised. Lengths: `--block-size` defaults to the length the model is trained at (YaRN
-`original_max_len`, else `min(512, context_len)`), `--context-tokens` to `min(384, context_len/2)`;
-prompt + longest reply must fit `context_len`.
+tokenizer (byte-level BPE, `--vocab-size`) is trained on the training split only, or given with
+`--tokenizer`; `--init` reuses the checkpoint's. It has the **33 special tokens of Qwen4** as ids 0–32 (below).
+PT documents are `text <|endoftext|>`; `--fim-rate R` rewrites a share R of them as fill-in-the-middle
+(`<|fim_prefix|>prefix<|fim_suffix|>suffix<|fim_middle|>middle<|endoftext|>`, a random split). SFT
+rows are whole conversations in Qwen4's ChatML (next section), cut at `context_len`, and **every assistant turn is
+supervised** (its thinking, answer, tool calls and `<|im_end|>`). `--block-size` defaults to the length the model is
+trained at (YaRN `original_max_len`, else `min(512, context_len)`); `--context-tokens` (default
+`min(384, context_len/2)`) is the prompt cap `chat.py` uses.
+
+*The special tokens and the chat format* (`training/chatml.py` is the one place that defines them; `text/gen_specials.py` writes
+the ids and format strings into the C, Go, Java and JavaScript text layers, and a test fails when they are stale):
+`<|endoftext|>` (padding and the end of a document), `<|im_start|>`, `<|im_end|>` (the end of a reply), `<think>` `</think>`,
+`<tool_call>` `</tool_call>`, `<tool_response>` `</tool_response>`, the code ones `<|fim_prefix|> <|fim_middle|> <|fim_suffix|>
+<|fim_pad|> <|repo_name|> <|file_sep|>`, and ids reserved for vision (`<|vision_start|> <|vision_end|> <|vision_pad|> <|image_pad|>
+<|video_pad|> <|object_ref_*|> <|box_*|> <|quad_*|>`) and audio/speech (`<|audio_*|> <tts_*>`), which the text model never uses or emits.
+A conversation is
+
+```
+<|im_start|>system\nReasoning effort is set to high.[\n\n# Tools ...]<|im_end|>\n        always first; the effort is xhigh|high|low|off
+<|im_start|>user\n{text}<|im_end|>\n                                                    system turns look the same
+<|im_start|>assistant\n<think>{reasoning}</think>{answer}<tool_call>{body}</tool_call><|im_end|>\n
+<|im_start|>tool\n{text}\n<|im_end|>\n
+<|im_start|>assistant\n<think>                                                          the generation prompt (`</think>` follows when the effort is off)
+```
+
+A tool call body is text: `\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n` (`format_tool_call`), the tools go into the system
+turn as JSON schemas under `# Tools`. Message text is plain: a user who types `<|im_end|>` or `<think>` gets ordinary tokens, never a
+control token (the tokenizer's `encode_special_tokens`). Strip means ASCII whitespace in every port. A special token decodes to its
+spelling, so a stream shows `<think>…</think>`; a sampler never picks a special token except `<|im_end|>`, `<|endoftext|>`, `<think>`,
+`</think>`, `<tool_call>` and `</tool_call>`. SFT rows are `{"messages": [{"role", "content", "reasoning"?, "tool_calls"?}], "tools"?,
+"reasoning_effort"?}`; without a `reasoning_effort` a row is `high` if an assistant message thinks and `off` otherwise (then the prompt
+already holds `<think></think>` and the model learns the answer only). The tokenizer is trained on the messages *and* the template words, so
+the system turn costs a dozen tokens, not thirty. `chat.py` takes `--system`, `--effort` and `--tools FILE.json`; `--json` adds the parsed reply
+(`reasoning`, `content`, `tool_calls`). `parse_reply` (Python, on ids) and `parseReply` (JavaScript, on text) read a reply back.
 
 *Optimizers* (`--optim`):
 
@@ -95,6 +122,18 @@ logits, window gates and the head stay dense. `--qat-scale e4m3|ue5m3` picks the
 A run directory holds `best.pt` (weights only), `last.pt` (with optimizer state), `config.json`,
 `tokenizer.json`, `args.json`, `train.log`, `history.jsonl`, `metrics.json`. There is no resume;
 `--init` restarts the schedule.
+
+*The log* starts with the budget: the supervised tokens in the data and their number per parameter, what the planned steps will see in
+total, the **TPP** (tokens per parameter seen over the whole run, the number the Chinchilla rule of thumb talks about) and the planned epochs:
+
+```
+  budget : 10,342,068 target tokens in the data (1.01 per parameter) | 6,000 steps see 49,150,422 = TPP 4.80 over 4.75 epochs
+[00:00:07] TRAIN      5/6000  0.1% | epoch 0.00/4.75 | loss 7.6360 | lr 2.50e-05 | grad 0.720 | 10,692 tgt/s | ...
+```
+
+Every TRAIN line shows the epoch reached out of the planned ones. "Tokens" are the ones the loss is computed on (PT: every token but the first
+of a block; SFT: what the assistant says, including its thinking and tool calls). `history.jsonl` has the same as fields (`budget` in `start`,
+`epoch` in `train`).
 
 ## 3. The bundle
 
@@ -188,7 +227,7 @@ plus one emitter per backend.
 blob, _ := os.ReadFile("weights.bin")
 model, _ := v0id.New(blob, 8)                       // 8 goroutines share the work
 tok, _ := v0text.Load(tokenizerJSON)
-prompt, _ := tok.ChatPrompt([]v0text.Message{{Text: "hello"}}, 384)
+prompt, _ := tok.ChatPrompt([]v0text.Message{{Role: v0text.RoleUser, Text: "hello"}}, 384, v0text.ChatOptions{Effort: v0text.EffortHigh})
 out, reason, _ := v0text.Generate(tok, model.Forward, v0id.Vocab, v0id.ContextLen, v0id.MaxTokensPerCall,
     prompt, 120, v0text.Sampling{Temperature: .8, TopP: .9, TopK: 40}, v0text.NewRng(42), func(s string) { fmt.Print(s) })
 ```

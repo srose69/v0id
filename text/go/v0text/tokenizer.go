@@ -10,22 +10,10 @@ import (
 	"unicode"
 )
 
-// The special tokens, always ids 0..6.
-const (
-	PAD = iota
-	UNK
-	BOS
-	SEP
-	EOS
-	USER
-	ASSISTANT
-	Specials
-)
-
 // Tokenizer is a loaded tokenizer.json.
 type Tokenizer struct {
 	vocab        map[string]int32
-	bytes        [][]byte // raw bytes of every token, nil for special tokens
+	bytes        [][]byte // raw bytes of every token (a special token: its spelling), nil for a token without any
 	maxTokenByte int
 	byteID       [256]int32
 	ranks        map[uint64]int32
@@ -33,10 +21,6 @@ type Tokenizer struct {
 }
 
 type tokenizerFile struct {
-	AddedTokens []struct {
-		ID      int  `json:"id"`
-		Special bool `json:"special"`
-	} `json:"added_tokens"`
 	Model struct {
 		Vocab  map[string]int  `json:"vocab"`
 		Merges json.RawMessage `json:"merges"`
@@ -90,16 +74,11 @@ func Load(data []byte) (*Tokenizer, error) {
 			}
 			raw = append(raw, b)
 		}
-		if plain && id >= Specials {
+		if plain {
 			t.bytes[id] = raw
 			if len(raw) > t.maxTokenByte {
 				t.maxTokenByte = len(raw)
 			}
-		}
-	}
-	for _, a := range f.AddedTokens {
-		if a.Special && a.ID < len(t.bytes) {
-			t.bytes[a.ID] = nil
 		}
 	}
 	for b := 0; b < 256; b++ {

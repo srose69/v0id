@@ -4,9 +4,6 @@ package v0text;
 public final class Sampler {
     private Sampler() {}
 
-    /** Every special token but <eos>: ids a chat model must never emit. */
-    public static final int[] DEFAULT_BANNED = {0, 1, 2, 3, 5, 6};
-
     /** exp(x) for doubles to ~1e-16 (CLDC has no Math.exp): range reduction by ln 2, a Taylor series, scaling by 2^k. */
     static double expd(double x) {
         if (x < -745.0) return 0.0;

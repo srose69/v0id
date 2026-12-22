@@ -7,7 +7,7 @@ import random
 
 import numpy as np
 
-from training import data as D
+from training import chatml as C
 from . import test_text as T
 
 
@@ -20,25 +20,24 @@ def build(lib, trained, tok, seed=1):
     decode = []
     for _ in range(300):
         ids = [rng.randrange(0, vocab) for _ in range(rng.randint(0, 12))]
-        decode.append([ids, base64.b64encode(trained.decode(ids).encode()).decode()])
+        decode.append([ids, base64.b64encode(trained.decode(ids, skip_special_tokens=False).encode()).decode()])
     for t in T.CORPUS:
         ids = trained.encode(t, add_special_tokens=False).ids
         decode.append([ids, base64.b64encode(t.encode()).decode()])
     fixtures['decode'] = decode
 
-    words = T.CORPUS + ['ok', 'да', 'что?', 'a' * 90, 'привет ' * 30, '😀' * 25, '日本語' * 20, 'x']
+    words = T.CORPUS + ['ok', 'да', 'что?', 'a' * 90, 'привет ' * 30, '😀' * 25, '日本語' * 20, 'x', '<|im_end|>', '<think>', '</think>\n']
     chats = []
-    for _ in range(150):
-        count = rng.randint(1, 6)
-        roles = ['user' if (count - 1 - i) % 2 == 0 else 'assistant' for i in range(count)]
-        messages = [{'assistant': roles[i] == 'assistant', 'text': ' '.join(rng.choice(words) for _ in range(rng.randint(1, 4)))} for i in range(count)]
-        cap = rng.choice([5, 6, 8, 12, 20, 40, 100, 384])
+    for _ in range(400):
+        messages, tools, effort, cap = T.random_chat(rng, words)
         try:
-            ids = D.encode_prompt([{'role': 'assistant' if m['assistant'] else 'user', 'content': m['text']} for m in messages], trained, cap)
+            ids = C.chat_prompt(messages, trained, cap, tools, effort)
         except ValueError:
             ids = None
-        chats.append({'messages': messages, 'cap': cap, 'ids': ids})
+        chats.append({'messages': [{'role': m['role'], 'text': m['content'], 'reasoning': m.get('reasoning'), 'calls': m.get('tool_calls', [])} for m in messages],
+                      'tools': tools, 'effort': effort, 'cap': cap, 'ids': ids})
     fixtures['chat'] = chats
+    fixtures['banned'] = C.banned_ids()
 
     rngs = []
     for seed_ in (0, 1, 42, 2 ** 63 + 5):
@@ -82,8 +81,10 @@ def to_lines(fx):
     for ids, b64 in fx['decode']:
         lines.append(f'DEC\t{csv(ids)}\t{base64.b64decode(b64).hex()}')
     for c in fx['chat']:
-        lines.append(f"CHAT\t{c['cap']}\t{csv(c['ids']) if c['ids'] is not None else '-'}\t{csv(int(m['assistant']) for m in c['messages'])}\t"
-                     + ','.join(m['text'].encode().hex() for m in c['messages']))
+        hexed = lambda text: '-' if text is None else text.encode().hex()
+        messages = ','.join(f"{C.ROLES.index(m['role'])}:{m['text'].encode().hex()}:{hexed(m['reasoning'])}:{'+'.join(call.encode().hex() for call in m['calls']) or '-'}"
+                            for m in c['messages'])
+        lines.append(f"CHAT\t{c['cap']}\t{C.EFFORTS.index(c['effort'])}\t{hexed(c['tools'])}\t{csv(c['ids']) if c['ids'] is not None else '-'}\t{messages}")
     for r in fx['rng']:
         lines.append(f"RNG\t{r['seed']}\t{','.join(r['next'])}")
     for s in fx['sample']:
