@@ -33,8 +33,8 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent / 'models/configs/v0id-33m.yaml
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--pt', nargs='+', metavar='PATH', help='text sources for pretraining')
-    mode.add_argument('--sft', nargs='+', metavar='PATH', help='dialogue sources for SFT')
+    mode.add_argument('--pt', nargs='+', metavar='PATH', help='text sources for pretraining: .txt .md .jsonl .parquet .arrow, a directory, or hf:owner/name[/FILE] streamed from the Hugging Face Hub')
+    mode.add_argument('--sft', nargs='+', metavar='PATH', help='dialogue sources for SFT: .jsonl .parquet .arrow, a directory, or hf:owner/name[/FILE]')
     p.add_argument('--tgx', action='store_true', help='sources are Telegram Desktop JSON exports')
     p.add_argument('--tgx-target', nargs='+', metavar='FROM_ID',
                    help='--sft --tgx: from_id of every sender the model imitates (see: python -m training.tgx EXPORT.json)')
@@ -52,6 +52,8 @@ def parse_args():
     p.add_argument('--context-len', type=int, help='a new context_len for the model (with --init: stretch a trained model; pair it with --rope-factor so that '
                    'context_len / factor stays the length it was trained at)')
     p.add_argument('--rope-factor', type=float, help='a new YaRN factor (the model needs rope: {type: yarn}); original_max_len resolves to context_len / factor')
+    p.add_argument('--limit', type=int, metavar='N', help='the first N rows of every .jsonl, .parquet, .arrow or hf: source (a streamed dataset needs it: it is read into memory)')
+    p.add_argument('--text-column', default='text', help='--pt: the column of a table or a stream with the text')
     p.add_argument('--fim-rate', type=float, default=0., help='--pt: share of documents rewritten as fill-in-the-middle (prefix-suffix-middle)')
     p.add_argument('--block-size', type=int, help='--pt window in tokens (default: the length the model is trained at: '
                    'yarn original_max_len, else min(512, context_len))')
@@ -78,7 +80,7 @@ def parse_args():
     early.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     section = train_section(early.parse_known_args()[0].config)
     allowed = {a.dest for a in p._actions} - {'help', 'pt', 'sft', 'tgx', 'tgx_target', 'tgx_top', 'tgx_context', 'config', 'init', 'tokenizer',
-                                               'vocab_size', 'out', 'device', 'log_json'}
+                                               'vocab_size', 'out', 'device', 'log_json', 'limit', 'text_column'}
     if set(section) - allowed:
         p.error(f'train: unknown keys {sorted(set(section) - allowed)}; allowed: {sorted(allowed)}')
     p.set_defaults(**section)
@@ -193,13 +195,13 @@ def main():
         raise ValueError(f'--block-size {block_size} exceeds the model context_len {config.context_len}')
     context_cap = args.context_tokens or min(384, config.context_len // 2)
     if stage == 'pt':
-        train_texts, val_texts = D.split_documents(D.pt_documents(args.pt, args.tgx), args.validation_fraction)
+        train_texts, val_texts = D.split_documents(D.pt_documents(args.pt, args.tgx, args.limit, args.text_column), args.validation_fraction)
         tokenizer = tokenizer or D.train_tokenizer(train_texts, args.vocab_size or config.vocab_size)
         train = D.TokenBlocks(D.encode_stream(train_texts, tokenizer, args.fim_rate, args.seed), block_size, args.block_stride)
         validation = D.TokenBlocks(D.encode_stream(val_texts, tokenizer), block_size)
         test, reply_cap = None, None
     else:
-        rows = D.sft_dialogues(args.sft, args.tgx, args.tgx_target, args.tgx_context, args.tgx_top)
+        rows = D.sft_dialogues(args.sft, args.tgx, args.tgx_target, args.tgx_context, args.tgx_top, args.limit)
         train_rows, val_rows, test_rows = D.split_dialogues(rows)
         tokenizer = tokenizer or D.train_tokenizer(D.message_texts(train_rows), args.vocab_size or config.vocab_size)
         train, validation, test = (D.encode_dialogues(r, tokenizer, config.context_len)       # whole conversations, cut at the context

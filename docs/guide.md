@@ -61,7 +61,17 @@ flattened state. `gate` is `x + σ(Wx + b) ⊙ branch` (bias starts at −2), `p
 | `--pt` `.txt` / `.md` | documents separated by blank lines |
 | `--pt` `.jsonl` | `{"text": "..."}` per line |
 | `--sft` `.jsonl` | `{"messages": [{"role": "user"/"assistant", "content": "..."}, …]}`, last = assistant |
+| `.parquet`, `.arrow` | the same columns as the `.jsonl` (`text`, or `messages`, `tools`, `reasoning_effort`); only those columns are read. Arrow is what `datasets` writes (an IPC stream, or a file) |
+| `hf:owner/name` | a dataset streamed from the Hugging Face Hub: its `.jsonl` files, else `.arrow`, else `.parquet`, one after another |
+| `hf:owner/name/FILE` | one file of a dataset repository |
 | `--tgx` | Telegram Desktop JSON export(s) for either mode |
+
+A directory is walked for all of these. `--limit N` takes the first N rows of every `.jsonl`, table or `hf:` source; a streamed dataset needs it
+(`train.py` keeps the documents in memory, and `hf:srs6901/FSS1STR` has 17.7 million rows). `--text-column` names the text column of a table (default `text`).
+The Hub is read with range requests through `huggingface_hub` (`pip install huggingface_hub`; `HF_TOKEN` or `huggingface-cli login` for a private dataset),
+so a limit stops the download. Parquet is read by row groups: a file written as one huge row group (`FSSFT1.parquet`: all 918k rows, 6 GB uncompressed)
+cannot be streamed, which is why a repository is read through its `.jsonl` when it has one.
+An assistant `content` of the form `<think>reasoning</think>answer` (how FSSFT1 keeps the thinking) becomes the `reasoning` field; other messages are used as they are.
 
 With `--tgx`, `--pt` uses every text message (chronological, duplicates dropped); `--sft` needs
 `--tgx-target FROM_ID [FROM_ID ...]` (the senders to imitate) and/or `--tgx-top N` (the N people with the most

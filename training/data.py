@@ -2,8 +2,9 @@
 
 Plain sources: ``.txt``/``.md`` (documents separated by blank lines), ``.jsonl`` ({"text": ...} per line for PT; for SFT
 {"messages": [{"role", "content", "reasoning"?, "tool_calls"?}, ...], "tools"?: [...], "reasoning_effort"?: ...} ending with an
-assistant message, see training/chatml.py for the format), or a directory of those. With ``tgx=True`` the sources are Telegram
-Desktop JSON exports instead. Pretraining separates documents with <|endoftext|> and can rewrite a share of them as fill-in-the-middle.
+assistant message, see training/chatml.py for the format), ``.parquet`` and ``.arrow`` tables with the same columns, or a directory of
+those. ``hf:owner/name`` streams a dataset from the Hugging Face Hub (``hf:owner/name/FILE`` one file of it) with range requests, the first ``limit`` rows.
+With ``tgx=True`` the sources are Telegram Desktop JSON exports instead. Pretraining separates documents with <|endoftext|> and can rewrite a share of them as fill-in-the-middle.
 """
 import collections
 import json
@@ -19,7 +20,9 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
 from . import chatml
 from .chatml import ENDOFTEXT, EOS, PAD, SPECIAL_TOKENS
-SOURCE_SUFFIXES = ('.txt', '.md', '.jsonl', '.json')
+SOURCE_SUFFIXES = ('.txt', '.md', '.jsonl', '.json', '.parquet', '.arrow')
+HF_PREFIX = 'hf:'
+THINK = re.compile(r'^\s*<think>(.*?)</think>(.*)$', re.S)
 
 
 # ---------------------------------------------------------------------------- tokenizer
@@ -46,8 +49,13 @@ def load_tokenizer(source):
 
 # ---------------------------------------------------------------------------- sources
 def source_files(paths):
+    """Paths of the files behind `paths` (directories are walked); an `hf:` source stays a string."""
     files = []
-    for path in map(Path, paths):
+    for path in paths:
+        if str(path).startswith(HF_PREFIX):
+            files.append(str(path))
+            continue
+        path = Path(path)
         if path.is_dir():
             files.extend(sorted(p for p in path.rglob('*') if p.suffix in SOURCE_SUFFIXES))
         elif path.exists():
@@ -57,6 +65,93 @@ def source_files(paths):
     if not files:
         raise ValueError(f'no sources found in {list(map(str, paths))}')
     return files
+
+
+def table_batches(handle, suffix, columns):
+    """The record batches of a Parquet file or an Arrow IPC stream/file (a path or an open file), only the `columns` it has. Columnar, as pyarrow
+    reads it: no row dicts of columns nobody asked for; Parquet is read by row groups, so a limit stops the reading early."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    if suffix == '.parquet':
+        reader = pq.ParquetFile(handle)
+        yield from reader.iter_batches(batch_size=256, columns=[c for c in columns if c in reader.schema_arrow.names])
+        return
+    if isinstance(handle, str):
+        handle = pa.memory_map(handle)
+    try:
+        batches = iter(pa.ipc.open_stream(handle))                 # what `datasets` writes
+    except pa.ArrowInvalid:
+        handle.seek(0)
+        reader = pa.ipc.open_file(handle)
+        batches = (reader.get_batch(i) for i in range(reader.num_record_batches))
+    for batch in batches:
+        yield batch.select([c for c in columns if c in batch.schema.names])
+
+
+def table_rows(handle, suffix, columns):
+    for batch in table_batches(handle, suffix, columns):
+        yield from batch.to_pylist()
+
+
+def hf_files(owner, name, file):
+    """The files to read of a dataset repository: the one asked for, else every .jsonl (or, failing that, .arrow or .parquet) file in name order.
+    Parquet is last: it is read by row groups, and a file written as one row group (FSSFT1.parquet: 6 GB in one) cannot be streamed."""
+    from huggingface_hub import HfApi
+    if file:
+        return ['/'.join(file)]
+    listed = HfApi().list_repo_files(f'{owner}/{name}', repo_type='dataset')
+    for suffix in ('.jsonl', '.arrow', '.parquet'):
+        chosen = sorted(f for f in listed if f.endswith(suffix))
+        if chosen:
+            return chosen
+    raise ValueError(f'hf:{owner}/{name} has no .jsonl, .arrow or .parquet files')
+
+
+def hf_rows(spec, columns):
+    """`hf:owner/name` (all its data files, one after another) or `hf:owner/name/FILE`: rows streamed from the Hugging Face Hub with range
+    requests (HF_TOKEN or `huggingface-cli login` for a private dataset), only as many as are asked for. Needs `pip install huggingface_hub`."""
+    try:
+        from huggingface_hub import HfFileSystem
+    except ImportError:
+        raise ImportError(f'{spec}: streaming from the Hugging Face Hub needs `pip install huggingface_hub`') from None
+    owner, name, *file = spec[len(HF_PREFIX):].split('/')
+    fs = HfFileSystem()
+    for path in hf_files(owner, name, file):
+        with fs.open(f'datasets/{owner}/{name}/{path}', 'rb') as handle:
+            suffix = Path(path).suffix
+            if suffix == '.jsonl':
+                yield from (json.loads(line) for line in handle if line.strip())          # split on \n only, like the local files
+            elif suffix in ('.parquet', '.arrow'):
+                yield from table_rows(handle, suffix, columns)
+            else:
+                raise ValueError(f'{spec}: {path} is not a .jsonl, .parquet or .arrow file')
+
+
+def source_rows(source, limit=None, columns=()):
+    """The rows (dicts) of one source: a .jsonl, .parquet or .arrow file or an `hf:` stream, at most `limit` of them; tables give only `columns`."""
+    if isinstance(source, str):
+        if not limit:
+            raise ValueError(f'{source}: a streamed dataset can be huge, say how many rows to take with --limit N')
+        rows = hf_rows(source, columns)
+    elif source.suffix == '.jsonl':
+        rows = (json.loads(line) for line in source.read_text(encoding='utf-8').split('\n') if line.strip())
+    else:
+        rows = table_rows(str(source), source.suffix, columns)
+    try:
+        for count, row in enumerate(rows):
+            if limit and count >= limit:
+                return
+            yield row
+    finally:
+        rows.close()
+
+
+def fold_thinking(message):
+    """A message of the shape `<think>reasoning</think>answer` (how datasets such as FSSFT1 keep the thinking in `content`) -> the
+    `reasoning` field train.py expects; anything else is returned as it is, without its empty (None) fields."""
+    message = {k: v for k, v in message.items() if v is not None}
+    found = THINK.match(message.get('content') or '') if message['role'] == 'assistant' and 'reasoning' not in message else None
+    return {**message, 'reasoning': found.group(1).strip(), 'content': found.group(2).strip()} if found else message
 
 
 def load_tg_messages(path):
@@ -83,8 +178,9 @@ def tg_is_text(message):
     return message.get('type') == 'message' and bool(message.get('from_id')) and bool(tg_text(message))
 
 
-def pt_documents(paths, tgx=False):
-    """Plain texts in source order (tgx: text messages, chronological, exact duplicates dropped)."""
+def pt_documents(paths, tgx=False, limit=None, text_column='text'):
+    """Plain texts in source order (tgx: text messages, chronological, exact duplicates dropped). `limit`: the rows to take of every
+    table, .jsonl or streamed dataset; `text_column`: the column of a table with the text (else its `messages` joined)."""
     files = source_files(paths)
     if tgx:
         rows = []
@@ -100,18 +196,16 @@ def pt_documents(paths, tgx=False):
         return texts
     texts = []
     for path in files:
-        if path.suffix == '.jsonl':
-            for line in path.read_text(encoding='utf-8').split('\n'):
-                if line.strip():
-                    row = json.loads(line)
-                    text = row.get('text') or '\n'.join(m['content'] for m in row.get('messages', []))
-                    if text.strip():
-                        texts.append(text.strip())
+        if isinstance(path, str) or path.suffix in ('.jsonl', '.parquet', '.arrow'):
+            for row in source_rows(path, limit, (text_column, 'messages')):
+                text = row.get(text_column) or '\n'.join(m['content'] for m in row.get('messages') or [] if m.get('content'))
+                if text and text.strip():
+                    texts.append(text.strip())
         elif path.suffix in ('.txt', '.md'):
             texts.extend(t.strip() for t in re.split(r'\n\s*\n', path.read_text(encoding='utf-8'))
                          if t.strip())
         else:
-            raise ValueError(f'{path}: use .txt/.jsonl, or pass --tgx for Telegram JSON exports')
+            raise ValueError(f'{path}: use .txt, .md, .jsonl, .parquet or .arrow, or pass --tgx for Telegram JSON exports')
     return texts
 
 
@@ -169,9 +263,10 @@ def rank_tg_senders(raw, context_messages=6, top=None, min_replies=20):
     return [s for count, s in ranked if count][:top]
 
 
-def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None):
+def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None, limit=None):
     """SFT dialogues. With `tgx`, `target_id` is one from_id or a list of them (one example per reply of each, from
-    that person's side), or `top=N` takes the N most trainable people of every export; all in time order."""
+    that person's side), or `top=N` takes the N most trainable people of every export; all in time order. Otherwise `limit` is the number
+    of rows to take of every .jsonl, table or streamed dataset."""
     files = source_files(paths)
     rows = []
     if tgx:
@@ -189,16 +284,14 @@ def sft_dialogues(paths, tgx=False, target_id=None, context_messages=6, top=None
         rows = [messages for _, messages in keyed]
     else:
         for path in files:
-            for line in path.read_text(encoding='utf-8').split('\n'):
-                if line.strip():
-                    row = json.loads(line)
-                    messages = row['messages']
-                    if len(messages) < 2 or messages[-1]['role'] != 'assistant':
-                        raise ValueError(f'{path}: every row needs messages ending with an assistant reply')
-                    bad = {m['role'] for m in messages} - set(chatml.ROLES)
-                    if bad:
-                        raise ValueError(f'{path}: unknown roles {sorted(bad)}; roles are {chatml.ROLES}')
-                    rows.append({k: row[k] for k in ('messages', 'tools', 'reasoning_effort') if k in row})
+            for row in source_rows(path, limit, ('messages', 'tools', 'reasoning_effort')):
+                messages = [fold_thinking(m) for m in row['messages']]
+                if len(messages) < 2 or messages[-1]['role'] != 'assistant':
+                    raise ValueError(f'{path}: every row needs messages ending with an assistant reply')
+                bad = {m['role'] for m in messages} - set(chatml.ROLES)
+                if bad:
+                    raise ValueError(f'{path}: unknown roles {sorted(bad)}; roles are {chatml.ROLES}')
+                rows.append({**{k: row[k] for k in ('tools', 'reasoning_effort') if row.get(k)}, 'messages': messages})
     rows = [row if isinstance(row, dict) else {'messages': row} for row in rows]
     if len(rows) < 14:
         raise ValueError(f'need at least 14 dialogues for train/validation/test splits, found {len(rows)}')

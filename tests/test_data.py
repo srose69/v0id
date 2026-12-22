@@ -156,3 +156,60 @@ def test_target_tokens_count_what_one_pass_supervises():
     dialogues = D.Dialogues([(np.array([1, 2, 3, 4, 5], dtype=np.uint16), mask(0, 0, 1, 1, 1)), (np.array([1, 2, 3], dtype=np.uint16), mask(0, 1, 0))])
     assert dialogues.target_tokens == 4 == D.Examples.target_tokens.fget(dialogues)
     assert dialogues.longest_reply == 3 and dialogues.description['dialogues'] == 2
+
+
+def write_tables(tmp_path):
+    """The same rows as a Parquet file, an Arrow IPC stream (what `datasets` writes) and an Arrow IPC file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    table = pa.table({'text': [f'document number {i} says something' for i in range(5)] + ['']})
+    pq.write_table(table, tmp_path / 'docs.parquet')
+    with pa.OSFile(str(tmp_path / 'stream.arrow'), 'wb') as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    with pa.OSFile(str(tmp_path / 'file.arrow'), 'wb') as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    return table.column('text').to_pylist()[:5]
+
+
+@pytest.mark.parametrize('name', ['docs.parquet', 'stream.arrow', 'file.arrow'])
+def test_pretraining_reads_parquet_and_arrow_tables_and_stops_at_the_limit(tmp_path, name):
+    texts = write_tables(tmp_path)
+    assert D.pt_documents([tmp_path / name]) == texts                       # the empty row is dropped
+    assert D.pt_documents([tmp_path / name], limit=2) == texts[:2]
+    assert sorted(D.pt_documents([tmp_path])) == sorted(texts * 3)         # a directory takes all three
+    assert D.pt_documents([tmp_path / name], text_column='nothing') == []
+
+
+def test_sft_reads_a_parquet_table_of_nested_messages_and_folds_the_thinking(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    message = pa.struct([('role', pa.string()), ('content', pa.string()), ('tool_calls', pa.string()), ('tool_call_id', pa.string())])
+    rows = [[{'role': 'user', 'content': f'question {i}', 'tool_calls': None, 'tool_call_id': None},
+             {'role': 'assistant', 'content': f'<think>so {i}</think>answer {i}' if i % 2 else f'answer {i}', 'tool_calls': None, 'tool_call_id': None}]
+            for i in range(20)]
+    pq.write_table(pa.table({'messages': pa.array(rows, pa.list_(message))}), tmp_path / 'chat.parquet')
+    got = D.sft_dialogues([tmp_path / 'chat.parquet'])
+    assert len(got) == 20 and len(D.sft_dialogues([tmp_path / 'chat.parquet'], limit=15)) == 15
+    assert got[1]['messages'][1] == {'role': 'assistant', 'reasoning': 'so 1', 'content': 'answer 1'}   # <think> in content -> the reasoning field
+    assert got[2]['messages'][1] == {'role': 'assistant', 'content': 'answer 2'}                      # None fields are gone, a plain answer is untouched
+    assert got[3]['messages'][0] == {'role': 'user', 'content': 'question 3'}
+
+
+def test_a_streamed_hub_dataset_needs_a_limit_and_is_cut_at_it(monkeypatch):
+    streamed = []
+
+    def fake(spec, columns):
+        streamed.append(spec)
+        return iter({'text': f'streamed {i}'} for i in range(1000))
+    monkeypatch.setattr(D, 'hf_rows', fake)
+    with pytest.raises(ValueError, match='--limit'):
+        D.pt_documents(['hf:owner/name'])
+    assert D.pt_documents(['hf:owner/name', 'hf:owner/other/file.jsonl'], limit=3) == ['streamed 0', 'streamed 1', 'streamed 2'] * 2
+    assert streamed == ['hf:owner/name', 'hf:owner/other/file.jsonl']
+
+
+def test_thinking_is_folded_only_in_an_assistant_message_without_reasoning():
+    assert D.fold_thinking({'role': 'user', 'content': '<think>x</think>y'}) == {'role': 'user', 'content': '<think>x</think>y'}
+    kept = {'role': 'assistant', 'reasoning': 'own', 'content': '<think>x</think>y'}
+    assert D.fold_thinking(kept) == kept
+    assert D.fold_thinking({'role': 'assistant', 'content': ' <think>a\nb</think>\nthe answer '}) == {'role': 'assistant', 'reasoning': 'a\nb', 'content': 'the answer'}

@@ -143,7 +143,7 @@ command line wins (`--config X.yaml --steps 500`). A key that is not a training 
 | `log_every`, `seed`, `threads` | the same | 25, 42, 2 |
 | `fim_rate` | `--fim-rate` | 0 (`--pt`: the share of documents rewritten as fill-in-the-middle) |
 
-The device, the output folder, the data, `--init`, `--tokenizer` and `--vocab-size` stay flags: they belong to a machine or a run, not to a model.
+The device, the output folder, the data (`--pt`, `--sft`, `--limit`, `--text-column`), `--init`, `--tokenizer` and `--vocab-size` stay flags: they belong to a machine or a run, not to a model.
 Every shipped config has a section. Only `v0id-10m` and `v0id-pocket` have been run with theirs; the others are starting points (the defaults written out,
 with a smaller microbatch and a lower learning rate for the 100M+ models), not tuned values.
 

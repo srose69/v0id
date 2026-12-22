@@ -7,4 +7,6 @@ pyyaml
 # optional
 # mlops-optimizers + nvfp4effma   --optim adamw on CUDA via mlops, --optim adamwqat (NVFP4 QAT), pack --dtype nvfp4
 # muon-optimizer                  --optim muon on torch < 2.9 (torch >= 2.9 uses torch.optim.Muon)
+# pyarrow                        --pt/--sft on .parquet and .arrow files
+# huggingface_hub                 --pt/--sft hf:owner/name, a dataset streamed from the Hub
 # pytest, pytest-xdist            tests (run in parallel by default, -n 0 for serial)

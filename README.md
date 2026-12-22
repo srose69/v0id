@@ -160,6 +160,30 @@ How the examples are made:
 
 The same flags work with any other data: `.txt` and `.jsonl` corpora, conversations with tools and thinking. See [docs/guide.md](docs/guide.md#2-training).
 
+## Train it on ready datasets
+
+Pretraining and SFT sets made for v0id are on the Hugging Face Hub. `train.py` streams them, so nothing is downloaded whole:
+
+| dataset | what it is | for |
+|---|---|---|
+| [srs6901/FSS1STR](https://huggingface.co/datasets/srs6901/FSS1STR) | the assistant text of FSS1 as one `text` column, 17.8 million rows, English and Russian | `--pt` |
+| [srs6901/FSS1](https://huggingface.co/datasets/srs6901/FSS1) | the full pretraining mix with its `messages` (`source`, `replied_to`, `reversed` fields) | `--pt` (user turns included) |
+| [srs6901/FSSFT1](https://huggingface.co/datasets/srs6901/FSSFT1) | 918 thousand ChatML conversations (UltraChat, Smol-SmolTalk, Nemotron instruction following), about a quarter of the assistant turns think | `--sft` |
+
+```bash
+pip install huggingface_hub pyarrow
+python train.py --pt hf:srs6901/FSS1STR --limit 200000 --config models/configs/v0id-33m.yaml --out runs/pt
+python train.py --sft hf:srs6901/FSSFT1 --limit 20000 --init runs/pt/best.pt --out runs/sft
+```
+
+> [!IMPORTANT]
+> `--limit N` is required for a streamed dataset: the documents are kept in memory, so take as many rows as your RAM and your time allow.
+> The `<think>…</think>` that FSSFT1 keeps inside `content` is turned into the `reasoning` field, so the model learns the thinking tokens.
+> Conversations longer than the model's `context_len` are cut, and one whose first reply does not fit is dropped.
+
+Local `.parquet` and `.arrow` files work the same way (`--pt shard.arrow`), and so does one file of a repository (`hf:srs6901/FSSFT1/FSSFT1.jsonl`). Details: [docs/guide.md](docs/guide.md#2-training).
+The cards of the datasets list the licenses of their sources, check them before you ship a model.
+
 ## Why
 
 - **Compose, don't fork.** A different task needs a different net: change the YAML, not the code.
