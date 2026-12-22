@@ -1,6 +1,6 @@
 # v0id
 
-**Design a small language model in a YAML file, train it, and run it on kernels generated for exactly that model, from any language that can call a C library.**
+**Design a language model in a YAML file, train it, and run it on kernels generated for exactly that model, from any language that can call a C library.**
 
 v0id is not one network, it is a design space: a stem, a residual stream and a list of layers.
 Every layer picks its own attention timescales, K/V sharing, FFN (dense or mixture of experts) and depth.
@@ -290,20 +290,50 @@ The chat screen is drawn on a `Canvas`:
 - scrolling with the keys or a drag, a footer with tokens/s
 - text goes in through a `TextBox`, the soft keys are ordinary MIDP commands
 
-### Words instead of noise
+### A ready demo model
 
-Train a small model on this repository's own docs with NVFP4 quantization-aware training.
-`v0id-10m` (10.2M parameters, every feature of the architecture) packs to 5 MiB, needs a 1.3 MiB offload buffer and takes about 25 minutes on one GPU:
+[models/v0id-10m-demo.srs](models/v0id-10m-demo.srs) is `v0id-10m` (10.2M parameters, NVFP4, 5 MiB) that answers questions about this repository:
+
+- pretrained on `docs/` and `README.md` (about 22 thousand tokens)
+- fine-tuned on 280 hand-written question and answer pairs, with the context stretched from 512 to 4096 by YaRN ×8 ([how](docs/config.md#rope))
+
+```bash
+python chat.py models/v0id-10m-demo.srs --message "how do I start the server" --effort off
+python chat.py models/v0id-10m-demo.srs --backend javame --export phone/ && python phone/build.py phone/     # the same model in a MIDlet
+python chat.py models/v0id-10m-demo.srs --backend wasm --export site/model                                    # ...or in a page
+```
+
+> [!IMPORTANT]
+> Use `--effort off` (the phone screen and the web box do): the model was trained without thinking, and `chat.py` asks for `high` by default.
+
+> [!NOTE]
+> It is a demo, not a benchmark.
+> The questions it was trained on come back word for word (279 of 280, greedy). A rephrased question is a coin flip between the right answer, another answer and noise.
+> A second turn works only for the few short dialogues it was trained on. It does not think and knows only those 280 answers.
+> The fine-tuning erased what the pretraining had memorized: as a raw continuation (`--prompt`) it no longer goes on with the docs (0 of 40 passages word for word, against 34 of 40 before).
+
+### Train it yourself
+
+The demo model is made in two steps: pretraining on the docs as a corpus, then fine-tuning on question and answer pairs. Both use NVFP4 quantization-aware training.
+`v0id-10m` needs a 1.3 MiB offload buffer on a phone; the pretraining takes about 25 minutes on one GPU, the fine-tuning a few minutes:
 
 ```bash
 python train.py --pt docs README.md --config models/configs/v0id-10m.yaml --device cuda:0 --out runs/10m-docs
 python pack.py runs/10m-docs/last.pt -o 10m.srs --half-dense
-python chat.py 10m.srs --prompt "Point it at a Telegram export and get a model that"           # a quick look, then --backend javame --export phone/
+python chat.py 10m.srs --prompt "Point it at a Telegram export and get a model that"           # a raw continuation
+
+# pairs.jsonl: {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]} per line, your own questions and answers
+python train.py --sft pairs.jsonl --init runs/10m-docs/last.pt --config models/configs/v0id-10m.yaml --context-len 4096 --rope-factor 8 --lr 5e-4 --steps 1500 --batch-size 8 --grad-accum 2 --out runs/10m-qa
+python pack.py runs/10m-qa/last.pt -o demo.srs --half-dense
+python chat.py demo.srs --message "how do I start the server" --effort off
 ```
 
+The demo model's pairs were 280 hand-written conversations, each repeated 8 times so that the small model learns them by heart.
+`--context-len` and `--rope-factor` stretch the context while fine-tuning: [docs/config.md](docs/config.md#rope).
+
 > [!NOTE]
-> The corpus is about 20 thousand tokens, so the model learns the docs by heart. Good for screenshots, not a quality benchmark.
-> A training window starts at every token (`block_stride: 1` in the YAML), so it can go on from the first words of any paragraph of the docs. A bare heading does not work: documents are cut at blank lines, so a heading is followed by the end of text.
+> A training window starts at every token (`block_stride: 1` in the YAML), so the model can go on from the first words of any paragraph.
+> A bare heading does not work: documents are cut at blank lines, so a heading is followed by the end of text.
 > Pack `last.pt`: validation is paragraphs it never saw, its loss rises while the model memorizes, so `best.pt` is a model from the first steps.
 
 > [!IMPORTANT]
@@ -361,7 +391,7 @@ python chat.py model.srs --backend javashards --shards 3 --export phones/      #
 - Weights come from the JAR, from the record store (loaded whole into RAM at start), or are sent once to a waiting shard (`--provision`, `python provision.py HOST PORT FILE`) and kept in RMS.
 
 Verified: the model split over separate JVM processes chained over TCP matches PyTorch on every layer layout, also with offloaded weights; the exported desktop runner serves it;
-two shard MIDlets and the client run in three MicroEmulator instances talking over sockets (about 11 tok/s for the pocket model: a token crosses every link twice).
+two shard MIDlets and the client run in three MicroEmulator instances talking over sockets (about 11 tok/s for the pocket model, 9 for the demo model: a token crosses every link twice).
 
 > [!NOTE]
 > Real phones and Bluetooth links are not tried.
@@ -370,7 +400,7 @@ two shard MIDlets and the client run in three MicroEmulator instances talking ov
 
 ## In a web page
 
-![the v0id-chat element in a page](assets/web-chat.png)
+![the v0id-chat element in a page: the demo model answering two questions](assets/web-chat.png)
 
 ```bash
 python chat.py model.srs --backend wasm --export site/model     # v0id.wasm, weights.bin, tokenizer.json, the JavaScript, a demo page
@@ -490,7 +520,7 @@ train.py        --pt / --sft training
 pack.py         checkpoint -> .srs
 chat.py         chat, completion, benchmark, export
 serve.py        the OpenAI-compatible server
-models/         the architecture: config, layers, RoPE/YaRN, PLE; configs/*.yaml
+models/         the architecture: config, layers, RoPE/YaRN, PLE; configs/*.yaml; v0id-10m-demo.srs, a ready demo model
 training/       data, the chat format (chatml.py), optimizers, NVFP4 QAT, the log
 dynamik/        generators (cpp zig cuda go java javame wasm php), weight layout, session, export
 primitives/     hand-written kernels: cpp/ zig/ cuda/ go/ java/ php/ rust/
@@ -504,7 +534,7 @@ docs/           guide.md, config.md
 ## Tests
 
 ```bash
-pytest                    # 329 tests, about a minute, on 4 workers (pytest-xdist); -n 0 for one process
+pytest                    # about 300 tests, a minute, on 4 workers (pytest-xdist); -n 0 for one process
 pytest --changed          # only what the files you touched need; --changed origin/main before a pull request
 pytest --midlet           # the 4 that build a Java ME MIDlet or run it in an emulator: one process, left out of the default run
 ```

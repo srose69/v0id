@@ -36,6 +36,10 @@ dimension `i` has `r_i` rotations over `original_max_len`; `r_i > beta_fast` kee
 frequency, `r_i < beta_slow` divides it by `factor`, between the two a linear ramp blends them.
 The multiplier is applied to cos and sin, so attention logits scale by its square.
 
+*Stretching a trained model.* `train.py --init CKPT --context-len 4096 --rope-factor 8` fine-tunes a checkpoint with a longer context: the flags replace `context_len` and
+`rope.factor` of the checkpoint's config (the model needs `rope: {type: yarn}`), and `original_max_len` stays `context_len / factor`, the length it was trained at (512 here).
+Choose the two so that this ratio does not change, or the positions are rescaled wrongly. The RoPE tables of the checkpoint are not loaded, they follow the new config.
+
 ## `residual`
 
 | `type` | keys | state |

@@ -4,6 +4,7 @@ tests/.kernels/
 .v0id_kernels/
 runs/
 *.srs
+!models/*.srs
 data/
 .pytest_cache/
 *.pt
